@@ -1,0 +1,135 @@
+# Kuytu
+
+Terminalden çalışan, sunucusuz, uçtan uca şifreli mesajlaşma. Tek dosyalık program; internet gerekmez.
+
+**Durum: P2 prototip (mixnet, gruplar, kuantum-hibrit eşleşme).** Henüz bağımsız bir güvenlik denetiminden geçmedi; hayati işler için güvenme.
+
+## Çalıştır
+
+```
+cargo build --release
+target/release/kuytu            # Windows: target\release\kuytu.exe
+```
+
+Seçenekler: `--profile <dosya>`, `--port <n>`, `--no-lan` (yerel ağı kapat), `--peer <adres:port>`,
+`--mix-rate-ms <ms>` (ortalama paket aralığı, 2000), `--hop-delay-ms <ms>` (düğüm başına ortalama bekleme, 1000),
+`--socks <adres:port>` (mixnet bağlantılarını bir SOCKS5 vekilinden geçir).
+
+Relay (karıştırıcı düğüm + posta kutusu):
+
+```
+kuytu relay [--listen 0.0.0.0:47480] [--public <dış-adres:port>] [--key <dosya>] [--dugum <kod>]... [--cover-ms 1000]
+```
+
+Açılışta bir düğüm kodu yazar; istemcide `/dugum <kod>` ile eklenir, `/kutu <kod>` ile posta kutusu yapılır.
+`--dugum` ile diğer relay'ler verilirse relay kendi sahte döngü paketlerini yollar ve kaçının döndüğünü sayar
+(çoğu dönmüyorsa biri trafiği tutuyor ya da atıyor demektir: n-1 saldırısı uyarısı).
+
+Panik parolası:
+
+```
+kuytu panik [--profile <dosya>]
+```
+
+Açılışta ana parola yerine panik parolası girilirse profil sessizce yok edilir ve aynı parolayla boş bir profil açılır;
+ekran normal açılıştan farksızdır. Dosyaya bakan biri panik parolası olup olmadığını göremez.
+
+## Eşleşme
+
+```
+A: /davet                     -> davet kodu
+B: /kabul <kod> ali           -> yanıt kodu
+A: /onayla <yanıt> veli
+A ve B: /guvenlik             -> 60 haneli numara; yüz yüze ya da sesli karşılaştır, aynıysa /dogrula
+```
+
+Kodlar sadece açık anahtar içerir, her kanaldan gönderilebilir. Araya biri girmediğini güvenlik numarası kanıtlar.
+İlk mesajı davet eden taraf atar (otomatik); karşı taraf o gelince yazabilir.
+Kodlar ML-KEM anahtarı taşıdığı için uzundur (yaklaşık 2000 karakter): kopyala-yapıştır içindir.
+
+## Gruplar
+
+```
+A: /grup-yap aile
+A: /grup-ekle aile veli        (A'nın kişisi olmalı)
+A: /grup-ekle aile cem
+B, C: /grup aile               -> yazılan her satır gruba gider
+```
+
+Grup sunucusu ve grup anahtarı yok. Her grup mesajı, her üyeye o üyeyle olan ikili Double Ratchet oturumundan ayrı bir zarf olarak
+gider. Ağdan bakan biri (relay'ler dahil) grubun varlığını, boyutunu ya da üyelerini göremez; her kopya sıradan bir 1 KiB zarftır.
+Birbirini tanımayan üyeler otomatik eşleşir: kurucu, eşleşme kodlarını aralarında taşır (aynı kuantum-hibrit eşleşme).
+Üye çıkarmak yeniden anahtarlama gerektirmez; çıkarılan kişiye sonraki kopyalar hiç gönderilmez.
+Kurucu bu taşımada araya girebilir; tam güvence için tanıştırılan kişiyle de `/guvenlik` karşılaştır (`/uyeler` gösterir).
+En fazla 16 kişi. Diğer komutlar: `/gruplar`, `/uyeler`, `/grup-cikar`, `/grup-ayril` (kurucu ayrılırsa grup kapanır).
+
+## Taşıma yolları
+
+| Yol | Nasıl |
+|---|---|
+| Yerel ağ (internetsiz) | Aynı ağdaki cihazlar kendiliğinden bulunur. Elle: `/baglan 192.168.1.20:47471` |
+| USB / dosya | `/disa mesajlar.bin` → başka cihazda `/ice mesajlar.bin`. Teslim onayları da aynı yoldan döner. |
+| Mixnet | En az bir relay (gerçek anonimlik için farklı kişilerin çalıştırdığı 3+). Uzak mesafe, internet ya da tamamen yerel ağ. |
+| Mixnet + SOCKS5 | `--socks 127.0.0.1:9050` (Tor) ya da kendi vekilin (`ssh -D 1080 sunucu` → `--socks 127.0.0.1:1080`): ilk düğüm ve posta kutusu IP'ni görmez. |
+| WireGuard / özel ağ | Kod gerekmez: aynı sanal ağdaysanız `/baglan 10.0.0.2:47471`, ya da relay'leri o ağda çalıştırın. |
+
+## Mixnet nasıl çalışır (Loopix tasarımı)
+
+```
+gönderen --Sphinx--> karıştırıcı --> karıştırıcı --> karıştırıcı --> posta kutusu <--şifreli yoklama-- alıcı
+```
+
+- **Sphinx paketleri** (`sphinx-packet`, Nym): her düğüm tek katman soyar; yalnızca bir sonraki düğümü bilir. Paketler her atlamada
+  bayt bayt değişir ve hep aynı boyuttadır (1 KiB zarf + başlık), giren ile çıkan eşleştirilemez.
+- **Rastgele bekletme:** gönderen her atlama için üstel dağılımlı bir bekleme seçer; düğüm paketi tutar, sıra karışır. Tor'un
+  yenildiği zamanlama eşleştirmesine karşı asıl koruma budur.
+- **Sabit hızda gönderim + sahte trafik:** istemci, mesaj yazsın yazmasın, rastgele (Poisson) aralıklarla tek paket yollar:
+  gerçek mesaj, son düğümde atılan sahte paket ya da kendi kutusuna dönen döngü paketi. Boşta olmak ile konuşmak dışarıdan aynı görünür.
+- **Tekrar koruması:** düğümler gördükleri paket etiketlerini saklar; aynı paket ikinci kez işlenmez.
+- **Posta kutusu:** her kişi için ayrı kutu kimliği (iki kişin seni aynı kutuyla eşleştiremez). Yoklama 3 saniyede bir, şifreli ve
+  sabit boyutlu; boş ve dolu yanıt aynı görünür. Teslim edilen mesaj düğümden silinir.
+- **Önyükleme:** yanıt kodu, kabul edenin posta kutusunu yalnızca davet edenin açabileceği şekilde şifreli taşır; ilk mesaj bile mixnet'ten gider.
+- **Kayıt yok:** relay paket, adres, zaman ya da kutu kimliği yazmaz; dakikada bir yalnızca toplam sayılar.
+
+## Güvenlik tasarımı
+
+- **Hesap, telefon, genel kimlik yok.** Her kişi için ayrı anahtar; iki kişi seni aynı kişi olarak eşleştiremez.
+- **Eşleşme:** X3DH tarzı dört X25519 işlemi + ML-KEM-768 (hibrit: kırmak için ikisinin de kırılması gerekir), imza yok
+  (konuşma sonradan üçüncü kişiye kanıtlanamaz). Başlık şifreleme sayesinde ratchet açık anahtarları da bu kök anahtarın altında
+  kalır; trafiği bugün kaydedip yarın kuantum bilgisayarla çözmeye çalışan biri içeriğe ulaşamaz.
+- **Mesajlar:** Double Ratchet + başlık şifreleme (Signal spesifikasyonu): her mesajda yeni anahtar, ileriye ve geriye dönük gizlilik.
+- **Zarf:** Her mesaj tam 1024 bayt, rastgele veriden ayırt edilemez; alıcı, sürüm ya da uzunluk bilgisi açıkta yok.
+  Alıcı, zarfları deneme-çözme ile bulur. Gönderimler sahte zarflarla 4'ün katına, dosyalar 16'nın katına tamamlanır.
+- **Profil:** Argon2id (64 MiB) + XChaCha20-Poly1305. Dosyada sihirli bayt yok. Parola unutulursa kurtarma yolu yok.
+  İsteğe bağlı panik parolası (dosyada varlığı görünmez).
+- **Terminal koruması:** Karşı taraftan gelen metindeki kontrol karakterleri, ANSI kaçışları ve yön değiştirme karakterleri etkisizleştirilir.
+- **Silme:** `/sure 1h` (süreli mesaj), `/sil`, `/sil iki` (karşı tarafa da istek), `/sil hepsi` (profili yok et).
+- Kriptografi kendi yazılmadı: x25519-dalek, RustCrypto (chacha20poly1305, hkdf, hmac, sha2, argon2, ml-kem), sphinx-packet.
+
+## Bilinen sınırlar
+
+- **Anonimlik kalabalıkla gelir.** 3 kullanıcılı bir ağda karıştırma ne kadar iyi olursa olsun saklanılan küme 3 kişidir.
+  Tüm düğümler tek kişinin elindeyse o kişi rotaları birleştirebilir.
+- `--socks` olmadan ilk karıştırıcı istemcinin IP'sini görür (nereye gittiğini değil); posta kutusu düğümü, kutuları yoklayan IP'yi
+  görür (gönderenleri değil). En iyisi kutuyu kendi relay'inde tutmak.
+- Düğüm listesi elle yönetiliyor; dizin/izin listesi yok. Bu yüzden bir gönderen, düğümleri herhangi bir adrese paket yollatabilir.
+- Düğüm anahtarı dönmüyor; tekrar listesi düğüm yeniden başlayınca sıfırlanıyor. Düğüm anahtar dosyası şifresiz.
+- Mixnet katmanı (Sphinx, yoklama) klasik X25519: kuantum bilgisayarlı biri bugünkü kayıtlardan ileride rotaları, yani kimin kimle
+  konuştuğunu çıkarabilir (içeriği değil). Kuantuma dayanıklı Sphinx henüz araştırma aşamasında.
+- Gruplarda kurucu tanıştırma sırasında araya girebilir (güvenlik numarasıyla anlaşılır). Kurucu çevrimdışıyken üye eklenemez;
+  henüz eşleşmemiş üyeye giden mesaj o üyeye ulaşmaz. Tanıştırma mixnet'te varsayılan ayarlarla yaklaşık bir dakika sürer.
+- Panik parolası yalnızca bu cihazdaki dosyayı yok eder; önceden alınmış kopyaları korumaz. SSD'de kalıntı kalabilir.
+- Yerel ağ modu (mixnet'ten ayrı) keşif paketiyle ağda bir Kuytu cihazı olduğunu belli eder; bağlantılar kimin kimle bağlandığını
+  gösterir (içerik değil). Tam gizlilik için `--no-lan` + mixnet.
+- Sabit hız trafik ister: varsayılan ayarla saatte yaklaşık 2-3 MB.
+- Cihaz ele geçirilip parola da bilinirse geçmiş okunur. SSD'de silinen dosyanın şifreli kalıntısı kalabilir.
+- Mesajlar bellekte silinmeden önce bir süre kalabilir; swap'a düşmesi engellenmiyor.
+- "Karşı taraftan sil" isteği, onun programı uyarsa çalışır.
+
+## Yol haritası
+
+- **P1 (bitti):** Mixnet: Sphinx, rastgele bekletme, sabit hız, sahte trafik, kör posta kutusu, `kuytu relay`.
+- **P2 (bitti):** Sunucusuz gruplar (ikili oturumlarla dağıtım + otomatik tanıştırma), ML-KEM-768 hibrit eşleşme, panik parolası,
+  SOCKS5 alt katmanı (Tor ya da kendi vekilin), relay döngü trafiği + n-1 uyarısı.
+- **Sonra:** Düğüm dizini + anahtar döndürme, trafiği HTTPS gibi gösterme, kuantuma dayanıklı mixnet katmanı.
+- **P3:** Bluetooth, LoRa/Meshtastic, başkalarının zarflarını taşıyan ağ (mesh).
