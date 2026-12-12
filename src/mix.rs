@@ -29,6 +29,8 @@ pub const DROP: [u8; 32] = [0u8; 32];
 
 pub const FRAME_PACKET: u8 = 1;
 pub const FRAME_FETCH: u8 = 2;
+/// Read a room board without deleting (rooms have many readers).
+pub const FRAME_BOARD: u8 = 3;
 pub const FETCH_IDS: usize = 32;
 pub const FETCH_BATCH: usize = 16;
 const FETCH_PT_LEN: usize = 1 + FETCH_IDS * 32;
@@ -218,6 +220,60 @@ pub fn fetch_unseal(resp: &Key32, data: &[u8]) -> Option<(Vec<Vec<u8>>, u32)> {
     Some((envs, remaining))
 }
 
+// ---------- room board read (encrypted, fixed size, non-destructive) ----------
+
+const BOARD_PT_LEN: usize = 32 + 8;
+pub const BOARD_REQ_LEN: usize = 32 + 24 + BOARD_PT_LEN + 16;
+const BOARD_RESP_PT_LEN: usize = 8 + 4 + 1 + FETCH_BATCH * ENVELOPE_LEN;
+pub const BOARD_RESP_LEN: usize = 24 + BOARD_RESP_PT_LEN + 16;
+
+pub fn board_request(node: &NodeDesc, board: &[u8; 32], since: u64) -> Option<(Vec<u8>, Key32)> {
+    let (eph_sec, eph_pub) = gen_keypair();
+    let (req, resp) = fetch_keys(&dh(&eph_sec, &node.key)?, &eph_pub, &node.key);
+    let mut pt = board.to_vec();
+    pt.extend_from_slice(&since.to_le_bytes());
+    let mut frame = vec![FRAME_BOARD];
+    frame.extend_from_slice(&eph_pub);
+    frame.extend_from_slice(&seal(&req, b"kuytu/v1/board-req", &pt));
+    Some((frame, resp))
+}
+
+pub fn board_open(node_sec: &Key32, node_pub: &[u8; 32], body: &[u8]) -> Option<([u8; 32], u64, Key32)> {
+    if body.len() != BOARD_REQ_LEN {
+        return None;
+    }
+    let eph_pub: [u8; 32] = body[..32].try_into().ok()?;
+    let (req, resp) = fetch_keys(&dh(node_sec, &eph_pub)?, &eph_pub, node_pub);
+    let pt = open(&req, b"kuytu/v1/board-req", &body[32..])?;
+    Some((pt[..32].try_into().ok()?, u64::from_le_bytes(pt[32..40].try_into().ok()?), resp))
+}
+
+pub fn board_seal(resp: &Key32, envs: &[Vec<u8>], cursor: u64, remaining: u32) -> Vec<u8> {
+    let mut pt = Vec::with_capacity(BOARD_RESP_PT_LEN);
+    pt.extend_from_slice(&cursor.to_le_bytes());
+    pt.extend_from_slice(&remaining.to_le_bytes());
+    pt.push(envs.len().min(FETCH_BATCH) as u8);
+    for i in 0..FETCH_BATCH {
+        match envs.get(i) {
+            Some(e) => pt.extend_from_slice(e),
+            None => pt.extend_from_slice(&decoy()),
+        }
+    }
+    seal(resp, b"kuytu/v1/board-resp", &pt)
+}
+
+pub fn board_unseal(resp: &Key32, data: &[u8]) -> Option<(Vec<Vec<u8>>, u64, u32)> {
+    let pt = open(resp, b"kuytu/v1/board-resp", data)?;
+    if pt.len() != BOARD_RESP_PT_LEN {
+        return None;
+    }
+    let cursor = u64::from_le_bytes(pt[..8].try_into().ok()?);
+    let remaining = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+    let n = (pt[12] as usize).min(FETCH_BATCH);
+    let envs = (0..n).map(|i| pt[13 + i * ENVELOPE_LEN..13 + (i + 1) * ENVELOPE_LEN].to_vec()).collect();
+    Some((envs, cursor, remaining))
+}
+
 // ---------- client network calls (background, silent on failure) ----------
 
 /// Optional SOCKS5 proxy for every mixnet connection (Tor, an SSH -D tunnel,
@@ -279,6 +335,32 @@ pub fn send_packet(to: SocketAddr, packet: Vec<u8>) {
         buf.push(FRAME_PACKET);
         buf.extend_from_slice(&packet);
         s.write_all(&buf)
+    });
+}
+
+/// Read a room board from `since`; keeps reading while more is waiting.
+pub fn fetch_board(node: NodeDesc, board: [u8; 32], mut since: u64, tx: Sender<Event>) {
+    std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Some((frame, resp)) = board_request(&node, &board, since) else { return };
+            let result = (|| -> std::io::Result<Vec<u8>> {
+                let mut s = connect(node.addr)?;
+                s.set_read_timeout(Some(Duration::from_secs(30)))?;
+                s.write_all(&frame)?;
+                let mut out = vec![0u8; BOARD_RESP_LEN];
+                s.read_exact(&mut out)?;
+                Ok(out)
+            })();
+            let Ok(data) = result else { return };
+            let Some((envs, cursor, remaining)) = board_unseal(&resp, &data) else { return };
+            if cursor != since || !envs.is_empty() {
+                let _ = tx.send(Event::Board { board, envs, cursor });
+            }
+            since = cursor;
+            if remaining == 0 {
+                return;
+            }
+        }
     });
 }
 

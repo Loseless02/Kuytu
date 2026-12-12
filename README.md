@@ -2,7 +2,7 @@
 
 Terminalden çalışan, sunucusuz, uçtan uca şifreli mesajlaşma. Tek dosyalık program; internet gerekmez.
 
-**Durum: P2 prototip (mixnet, gruplar, kuantum-hibrit eşleşme).** Henüz bağımsız bir güvenlik denetiminden geçmedi; hayati işler için güvenme.
+**Durum: P2 prototip (mixnet, gruplar, odalar, kuantum-hibrit eşleşme).** Henüz bağımsız bir güvenlik denetiminden geçmedi; hayati işler için güvenme.
 
 ## Çalıştır
 
@@ -34,6 +34,25 @@ kuytu panik [--profile <dosya>]
 Açılışta ana parola yerine panik parolası girilirse profil sessizce yok edilir ve aynı parolayla boş bir profil açılır;
 ekran normal açılıştan farksızdır. Dosyaya bakan biri panik parolası olup olmadığını göremez.
 
+İlk açılışta `/basla` adım adım rehber verir; `/yardim <konu>` konulara göre yardım
+(baslangic, kisiler, grup, oda, baglanti, mixnet, guvenlik, hepsi).
+
+## İki cihazla deneme
+
+1. Exe tek dosya: diğer Windows cihaza `kuytu.exe`'yi kopyala (kurulum yok). Linux/macOS: `cargo build --release`.
+2. İki cihazda da `kuytu` aç, birer parola seç.
+3. Biri `/davet`, diğeri `/kabul <kod> <isim>`, ilki `/onayla <yanıt> <isim>`. Kodları her yoldan taşıyabilirsin
+   (USB, e-posta, başka bir mesajlaşma uygulaması). Sonra iki tarafta `/guvenlik` ile numaraları karşılaştırın.
+4. Bağlantı yolunu seç:
+   - **Aynı Wi-Fi / ağ:** kendiliğinden bulunur. Windows güvenlik duvarı sorarsa "Özel ağ" için izin ver
+     (TCP 47471, UDP 47470). Bulamazsa: `/baglan <diğer-cihaz-ip>:47471`.
+   - **Farklı yerler, en kolayı:** ikinizin de eriştiği bir klasör (Syncthing, Dropbox, OneDrive): iki tarafta `/klasor <yol>`.
+   - **Hiç ortak yol yoksa:** `/metin` çıktısını herhangi bir uygulamadan gönder, karşı taraf `/metin-al` ile yapıştırsın.
+   - **En gizlisi:** mixnet (aşağıda); bir cihazda `kuytu relay --public <dış-ip>:47480`, port yönlendirme gerekir.
+5. Birden çok kişi: `/oda-yap <isim>` (kodla katılınır) ya da `/grup-yap <isim>` (eşleşmiş kişilerle).
+
+`/durum` hangi yolların açık olduğunu ve bekleyen mesajları gösterir.
+
 ## Eşleşme
 
 ```
@@ -63,12 +82,30 @@ Birbirini tanımayan üyeler otomatik eşleşir: kurucu, eşleşme kodlarını a
 Kurucu bu taşımada araya girebilir; tam güvence için tanıştırılan kişiyle de `/guvenlik` karşılaştır (`/uyeler` gösterir).
 En fazla 16 kişi. Diğer komutlar: `/gruplar`, `/uyeler`, `/grup-cikar`, `/grup-ayril` (kurucu ayrılırsa grup kapanır).
 
+## Odalar
+
+```
+A: /oda-yap meydan            -> oda kodu (kısa)
+B, C, D: /oda-katil <kod> meydan
+/takma <ad>                   odada görünen ad;  /kimler  son 15 dakikada yazanlar
+```
+
+Eşleşme gerekmez: kodu olan herkes odadadır ve aynı anda konuşabilir. Her oda mesajı da 1 KiB'lık, diğerlerinden ayırt edilemeyen
+bir zarftır. Üyeler aldıkları oda zarflarını bir saat boyunca yeniden taşır; böylece mesajlar cihazdan cihaza sıçrar (küçük bir mesh):
+A ile C hiç bağlı olmasa bile, B ikisine de ulaşıyorsa mesaj gider. Odayı kuranın posta kutusu varsa oda, o relay'de bir panoya da
+yazılır: gönderim mixnet'ten anonim gider, üyeler panoyu şifreli ve sabit boyutlu isteklerle okur, sonradan katılan geçmişi de görür.
+
+Gruptan farkı: odada kimlik doğrulanmaz (takma adı herkes seçebilir; `#a1b2` eki aynı adlı kişileri ayırır), oda içinde ileriye
+dönük gizlilik yoktur (kodu sonradan ele geçiren, panoda ya da cihazlarda kalanları okur). Kimin kim olduğu önemliyse grup kullan.
+
 ## Taşıma yolları
 
 | Yol | Nasıl |
 |---|---|
 | Yerel ağ (internetsiz) | Aynı ağdaki cihazlar kendiliğinden bulunur. Elle: `/baglan 192.168.1.20:47471` |
 | USB / dosya | `/disa mesajlar.bin` → başka cihazda `/ice mesajlar.bin`. Teslim onayları da aynı yoldan döner. |
+| Ortak klasör | `/klasor <yol>`: Syncthing, Dropbox, ağ paylaşımı ya da takılı USB. Her cihaz rastgele adlı tek bir dosya yazar, diğerlerininkini okur (ölü mektup kutusu). |
+| Metin | `/metin` bekleyen zarfları base64 satırları olarak yazar; herhangi bir kanaldan (e-posta, başka uygulama, SMS) gönderilir, `/metin-al` ile yapıştırılır. |
 | Mixnet | En az bir relay (gerçek anonimlik için farklı kişilerin çalıştırdığı 3+). Uzak mesafe, internet ya da tamamen yerel ağ. |
 | Mixnet + SOCKS5 | `--socks 127.0.0.1:9050` (Tor) ya da kendi vekilin (`ssh -D 1080 sunucu` → `--socks 127.0.0.1:1080`): ilk düğüm ve posta kutusu IP'ni görmez. |
 | WireGuard / özel ağ | Kod gerekmez: aynı sanal ağdaysanız `/baglan 10.0.0.2:47471`, ya da relay'leri o ağda çalıştırın. |
@@ -129,7 +166,9 @@ gönderen --Sphinx--> karıştırıcı --> karıştırıcı --> karıştırıcı
 ## Yol haritası
 
 - **P1 (bitti):** Mixnet: Sphinx, rastgele bekletme, sabit hız, sahte trafik, kör posta kutusu, `kuytu relay`.
+- **P3 (bitti):** Odalar (kodla katılım, cihazdan cihaza yeniden taşıma, mixnet panosu), ortak klasör ve metin taşıma yolları,
+  yardım konuları, `/basla`, `/durum`, `/ara`, okunmamış sayacı, zil.
 - **P2 (bitti):** Sunucusuz gruplar (ikili oturumlarla dağıtım + otomatik tanıştırma), ML-KEM-768 hibrit eşleşme, panik parolası,
   SOCKS5 alt katmanı (Tor ya da kendi vekilin), relay döngü trafiği + n-1 uyarısı.
 - **Sonra:** Düğüm dizini + anahtar döndürme, trafiği HTTPS gibi gösterme, kuantuma dayanıklı mixnet katmanı.
-- **P3:** Bluetooth, LoRa/Meshtastic, başkalarının zarflarını taşıyan ağ (mesh).
+- **Sonra da:** Bluetooth, LoRa/Meshtastic, üye olmayanların da zarf taşıdığı tam mesh.

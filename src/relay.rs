@@ -4,7 +4,7 @@
 
 use crate::crypto::{Key32, random_bytes};
 use crate::envelope::ENVELOPE_LEN;
-use crate::mix::{self, FETCH_BATCH, FETCH_REQ_LEN, FRAME_FETCH, FRAME_PACKET, NodeDesc, PACKET_LEN, Processed};
+use crate::mix::{self, BOARD_REQ_LEN, FETCH_BATCH, FETCH_REQ_LEN, FRAME_BOARD, FRAME_FETCH, FRAME_PACKET, NodeDesc, PACKET_LEN, Processed};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -68,7 +68,9 @@ struct Shared {
     key: Key32,
     public: [u8; 32],
     replay: Mutex<Replay>,
-    mailboxes: Mutex<HashMap<[u8; 32], VecDeque<(Vec<u8>, Instant)>>>,
+    /// Mailbox id -> (envelope, arrival, sequence number for board reads).
+    mailboxes: Mutex<HashMap<[u8; 32], VecDeque<(Vec<u8>, Instant, u64)>>>,
+    seq: AtomicU64,
     scheduler: Mutex<Sender<(Instant, SocketAddr, Vec<u8>)>>,
     stats: Stats,
     /// Secret destination of this relay's own loop packets.
@@ -117,6 +119,7 @@ pub fn run(args: RelayArgs) -> std::io::Result<()> {
         public,
         replay: Mutex::new(Replay { current: HashSet::new(), previous: HashSet::new() }),
         mailboxes: Mutex::new(HashMap::new()),
+        seq: AtomicU64::new(1),
         scheduler: Mutex::new(tx),
         stats: Stats::default(),
         loop_id: random_bytes(),
@@ -174,9 +177,33 @@ fn handle(mut s: TcpStream, sh: &Shared) -> std::io::Result<()> {
             s.set_write_timeout(Some(Duration::from_secs(10)))?;
             s.write_all(&mix::fetch_seal(&resp, &envs, remaining))?;
         }
+        FRAME_BOARD => {
+            let mut body = vec![0u8; BOARD_REQ_LEN];
+            s.read_exact(&mut body)?;
+            let Some((board, since, resp)) = mix::board_open(&sh.key, &sh.public, &body) else {
+                sh.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            let (envs, cursor, remaining) = read_board(sh, &board, since);
+            sh.stats.fetches.fetch_add(1, Ordering::Relaxed);
+            s.set_write_timeout(Some(Duration::from_secs(10)))?;
+            s.write_all(&mix::board_seal(&resp, &envs, cursor, remaining))?;
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// Room boards are read, not emptied: every member reads the same envelopes.
+fn read_board(sh: &Shared, board: &[u8; 32], since: u64) -> (Vec<Vec<u8>>, u64, u32) {
+    let mut mb = sh.mailboxes.lock().unwrap();
+    let Some(q) = mb.get_mut(board) else { return (Vec::new(), since, 0) };
+    q.retain(|(_, at, _)| at.elapsed() < MAILBOX_TTL);
+    let newer: Vec<&(Vec<u8>, Instant, u64)> = q.iter().filter(|e| e.2 > since).collect();
+    let out: Vec<Vec<u8>> = newer.iter().take(FETCH_BATCH).map(|e| e.0.clone()).collect();
+    let cursor = newer.iter().take(FETCH_BATCH).map(|e| e.2).last().unwrap_or(since);
+    let remaining = newer.len().saturating_sub(FETCH_BATCH) as u32;
+    (out, cursor, remaining)
 }
 
 fn on_packet(pkt: &[u8], sh: &Shared) {
@@ -211,7 +238,7 @@ fn on_packet(pkt: &[u8], sh: &Shared) {
             if q.len() >= MAILBOX_MAX {
                 q.pop_front();
             }
-            q.push_back((envelope, Instant::now()));
+            q.push_back((envelope, Instant::now(), sh.seq.fetch_add(1, Ordering::Relaxed)));
             sh.stats.delivered.fetch_add(1, Ordering::Relaxed);
         }
         Processed::Drop => {
@@ -226,10 +253,10 @@ fn take_mail(sh: &Shared, ids: &[[u8; 32]]) -> (Vec<Vec<u8>>, u32) {
     let mut out = Vec::new();
     for id in ids {
         if let Some(q) = mb.get_mut(id) {
-            q.retain(|(_, at)| at.elapsed() < MAILBOX_TTL);
+            q.retain(|(_, at, _)| at.elapsed() < MAILBOX_TTL);
             while out.len() < FETCH_BATCH {
                 match q.pop_front() {
-                    Some((e, _)) => out.push(e),
+                    Some((e, _, _)) => out.push(e),
                     None => break,
                 }
             }

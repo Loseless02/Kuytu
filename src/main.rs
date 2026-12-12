@@ -1,3 +1,4 @@
+mod carry;
 mod crypto;
 mod envelope;
 mod groups;
@@ -6,7 +7,9 @@ mod net;
 mod pairing;
 mod ratchet;
 mod relay;
+mod rooms;
 mod store;
+mod ui;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +37,8 @@ pub enum Event {
     Peer(SocketAddr),
     Tick,
     MixTick,
+    /// Envelopes read from a room board, and the new read position.
+    Board { board: [u8; 32], envs: Vec<Vec<u8>>, cursor: u64 },
 }
 
 const ACK_TTL: i64 = 3600;
@@ -42,19 +47,20 @@ const SEEN_MAX: usize = 20_000;
 const PEER_TTL: Duration = Duration::from_secs(30);
 const FAILED_TTL: Duration = Duration::from_secs(60);
 const FAILED_MAX: usize = 50_000;
-const TICK: Duration = Duration::from_secs(3);
+pub(crate) const TICK: Duration = Duration::from_secs(3);
 /// Resend an unacknowledged message through the mixnet after this long.
 const MIX_RETRY: i64 = 30;
 const MIX_QUEUE_MAX: usize = 64;
 const LOOP_COVER_SHARE: f64 = 0.2;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Chat {
     Contact([u8; 8]),
     Group([u8; 16]),
+    Room([u8; 32]),
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize)]
 struct State {
     contacts: Vec<Contact>,
     invites: Vec<PendingInvite>,
@@ -68,6 +74,50 @@ struct State {
     provider: Option<NodeDesc>,
     #[serde(default)]
     groups: Vec<groups::Group>,
+    #[serde(default)]
+    rooms: Vec<rooms::Room>,
+    /// Room envelopes being carried (mine and passed-on ones).
+    #[serde(default)]
+    room_out: Vec<rooms::RoomOut>,
+    /// Nickname shown in rooms.
+    #[serde(default)]
+    nick: Option<String>,
+    /// Shared folder used as a dead drop.
+    #[serde(default)]
+    folder: Option<PathBuf>,
+    /// Random name of my file in the shared folder.
+    #[serde(default = "random8")]
+    drop_id: [u8; 8],
+    #[serde(default = "yes")]
+    bell: bool,
+}
+
+fn random8() -> [u8; 8] {
+    crypto::random_bytes()
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            contacts: Vec::new(),
+            invites: Vec::new(),
+            outbox: Vec::new(),
+            seen: Vec::new(),
+            nodes: Vec::new(),
+            provider: None,
+            groups: Vec::new(),
+            rooms: Vec::new(),
+            room_out: Vec::new(),
+            nick: None,
+            folder: None,
+            drop_id: random8(),
+            bell: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -145,6 +195,8 @@ struct Args {
 
 enum Pending {
     DestroyProfile,
+    /// Pasted text-armor lines decoded so far.
+    TextImport(Vec<Vec<u8>>),
 }
 
 struct App {
@@ -160,6 +212,10 @@ struct App {
     mix_queue: VecDeque<(SocketAddr, Vec<u8>)>,
     hop_delay: Duration,
     tx: Sender<Event>,
+    profile: PathBuf,
+    unread: HashMap<Chat, usize>,
+    folder_seen: HashMap<PathBuf, std::time::SystemTime>,
+    last_drop: Option<[u8; 32]>,
 }
 
 fn now() -> i64 {
@@ -216,51 +272,17 @@ fn fmt_duration(s: i64) -> String {
     }
 }
 
-const HELP: &str = "\
-Komutlar (İngilizce karşılıkları parantezde):
-  /davet                      yeni kişi için davet kodu üret       (/invite)
-  /kabul <kod> <isim>         davet kodunu kabul et, yanıt kodu al (/accept)
-  /onayla <kod> <isim>        yanıt kodunu gir, eşleşmeyi bitir    (/confirm)
-  /kisiler                    kişiler                              (/contacts)
-  /sohbet <isim>              sohbet seç; sonra yazdığın her satır gider (/chat)
-  /gecmis [adet]              seçili sohbetin geçmişi              (/history)
-  /guvenlik [isim]            güvenlik numarası; yüz yüze/sesle karşılaştır (/safety)
-  /dogrula <isim>             numara aynıysa kişiyi doğrulanmış işaretle (/verify)
-  /sure <30s|10m|2h|1d|kapali> seçili sohbette mesajlar bu süre sonra silinir (/timer)
-  /sil                        seçili sohbetin geçmişini sil (sadece sende) (/wipe)
-  /sil iki                    geçmişi sil + karşı tarafa silme isteği gönder
-  /sil hepsi                  TÜM profili geri dönüşsüz yok et
-  /kisi-sil <isim>            kişiyi ve anahtarlarını sil          (/remove)
-  /esler                      yerel ağda görülen cihazlar          (/peers)
-  /baglan <adres:port>        bir cihaza elle bağlan               (/connect)
-Gruplar (sunucu yok; her mesaj her üyeye ayrı ikili şifreli oturumdan gider):
-  /grup-yap <isim>            grup kur (kurucu sensin)            (/group-new)
-  /grup-ekle <grup> <kişi>    kişiyi gruba ekle                    (/group-add)
-  /grup-cikar <grup> <üye>    üyeyi çıkar; sonraki mesajları almaz (/group-kick)
-  /grup-ayril <grup>          gruptan ayrıl (kurucuysan grup kapanır) (/group-leave)
-  /gruplar                    gruplar                              (/groups)
-  /grup <isim>                grup sohbetini seç                   (/group)
-  /uyeler [grup]              üyeler ve bağlantı durumu            (/members)
-Mixnet (takip edilemez taşıma):
-  /dugum <kod>                karıştırıcı düğüm ekle (kod: kuytu relay çıktısı) (/node)
-  /dugumler                   düğümler                             (/nodes)
-  /dugum-sil <no>             düğümü listeden çıkar                (/node-remove)
-  /kutu <kod|kapali>          posta kutumun duracağı düğüm (en iyisi kendi relay'in) (/mailbox)
-  /mixnet                     mixnet durumu                        (/mixnet)
-  /disa <dosya>               bekleyen mesajları dosyaya yaz (USB ile taşı) (/export)
-  /ice <dosya>                taşınan dosyadaki mesajları al       (/import)
-  /temizle                    ekranı ve kaydırma geçmişini temizle (/clear)
-  /cikis                      çık, ekranı temizle                  (/quit)
-  //metin                     '/' ile başlayan bir mesaj gönder";
-
 impl App {
     fn prompt(&self) {
-        let name = match (self.cur_contact(), self.cur_group()) {
-            (Some(ci), _) => self.state.contacts[ci].name.clone(),
-            (_, Some(gi)) => format!("#{}", self.state.groups[gi].name),
+        let name = match (self.cur_contact(), self.cur_group(), self.cur_room()) {
+            (Some(ci), _, _) => self.state.contacts[ci].name.clone(),
+            (_, Some(gi), _) => format!("#{}", self.state.groups[gi].name),
+            (_, _, Some(ri)) => format!("~{}", self.state.rooms[ri].name),
             _ => String::new(),
         };
-        print!("kuytu{}{}> ", if name.is_empty() { "" } else { ":" }, name);
+        let unread = self.unread_total();
+        let badge = if unread > 0 { format!(" ({unread} yeni)") } else { String::new() };
+        print!("kuytu{}{}{}> ", if name.is_empty() { "" } else { ":" }, name, badge);
         let _ = std::io::stdout().flush();
     }
 
@@ -271,15 +293,28 @@ impl App {
     fn cur_contact(&self) -> Option<usize> {
         match self.current? {
             Chat::Contact(id) => self.contact(id),
-            Chat::Group(_) => None,
+            _ => None,
         }
     }
 
     fn cur_group(&self) -> Option<usize> {
         match self.current? {
             Chat::Group(id) => self.state.groups.iter().position(|g| g.id == id),
-            Chat::Contact(_) => None,
+            _ => None,
         }
+    }
+
+    fn cur_room(&self) -> Option<usize> {
+        match self.current? {
+            Chat::Room(id) => self.state.rooms.iter().position(|r| r.id() == id),
+            _ => None,
+        }
+    }
+
+    /// Open a chat: remember it and clear its unread count.
+    fn select(&mut self, chat: Chat) {
+        self.current = Some(chat);
+        self.unread.remove(&chat);
     }
 
     /// A fresh mailbox id, and the route to it for a pairing code (if I have a provider).
@@ -338,8 +373,11 @@ impl App {
         if let Some(gi) = self.cur_group() {
             return self.send_group_text(gi, text);
         }
+        if let Some(ri) = self.cur_room() {
+            return self.send_room_text(ri, text);
+        }
         let Some(ci) = self.cur_contact() else {
-            println!("Önce bir sohbet seç: /sohbet <isim> ya da /grup <isim>  (kişiler: /kisiler)");
+            println!("Önce bir sohbet seç: /sohbet <isim>, /grup <isim> ya da /oda <isim>  (yardım: /yardim)");
             return;
         };
         if !self.state.contacts[ci].session.ratchet.can_send() {
@@ -362,7 +400,8 @@ impl App {
     }
 
     fn batch(&self) -> Vec<Vec<u8>> {
-        let mut envs: Vec<Vec<u8>> = self.state.outbox.iter().map(|o| o.env.clone()).collect();
+        let mut envs: Vec<Vec<u8>> =
+            self.state.outbox.iter().map(|o| o.env.clone()).chain(self.state.room_out.iter().map(|r| r.env.clone())).collect();
         // Pad to a multiple of 4 (at least 4) so an observer can't count messages.
         let target = envs.len().div_ceil(4).max(1) * 4;
         while envs.len() < target {
@@ -401,7 +440,7 @@ impl App {
         if let Some(s) = self.state.seen.iter().find(|s| s.hash == hash) {
             // Duplicate: our ack may have been lost. Re-ack if none is pending.
             let (contact, msgid, kind) = (s.contact, s.msgid, s.kind);
-            if kind == Kind::Ack as u8 {
+            if kind == Kind::Ack as u8 || contact == rooms::ROOM_CONTACT {
                 return false;
             }
             if let Some(o) = self.state.outbox.iter_mut().find(|o| o.ack_of == Some(msgid)) {
@@ -416,6 +455,9 @@ impl App {
         }
         if self.failed.get(&hash).is_some_and(|t| t.elapsed() < FAILED_TTL) {
             return false;
+        }
+        if self.receive_room(env, hash) {
+            return true;
         }
         for ci in 0..self.state.contacts.len() {
             let c = &self.state.contacts[ci];
@@ -442,7 +484,8 @@ impl App {
                 // Local receive time, not the sender's claim: a forged future
                 // timestamp would otherwise dodge the disappearing-message timer.
                 let ts = now();
-                println!("\r[{}] {}: {}", fmt_time(ts), name, sanitize(&text));
+                let bell = self.mark_unread(Chat::Contact(self.state.contacts[ci].id));
+                println!("\r[{}] {}: {}{}", fmt_time(ts), name, sanitize(&text), bell);
                 self.state.contacts[ci].history.push(Msg { out: false, text, ts, msgid: p.msgid, delivered: true });
             }
             Kind::Ack => {
@@ -481,7 +524,8 @@ impl App {
 
     // ---------- housekeeping ----------
 
-    fn tick(&mut self) {
+    /// Returns true if something was printed (the prompt needs redrawing).
+    fn tick(&mut self) -> bool {
         let t = now();
         let mut changed = false;
         let before = self.state.outbox.len();
@@ -494,6 +538,16 @@ impl App {
                 changed |= n != c.history.len();
             }
         }
+        for r in &mut self.state.rooms {
+            if let Some(ttl) = r.timer {
+                let n = r.history.len();
+                r.history.retain(|m| m.ts > t - ttl);
+                changed |= n != r.history.len();
+            }
+        }
+        let n = self.state.room_out.len();
+        self.state.room_out.retain(|r| r.expires > t);
+        changed |= n != self.state.room_out.len();
         for g in &mut self.state.groups {
             if let Some(ttl) = g.timer {
                 let n = g.history.len();
@@ -512,12 +566,14 @@ impl App {
         self.failed.retain(|_, at| at.elapsed() < FAILED_TTL);
         changed |= self.share_routes();
         changed |= self.retry_intros();
+        changed |= self.flush_held();
         changed |= self.refill_mix();
         if changed {
             self.save();
         }
         self.sync();
         self.fetch();
+        self.folder_exchange() > 0
     }
 
     // ---------- mixnet ----------
@@ -564,6 +620,19 @@ impl App {
         }
         let t = now();
         let mut changed = false;
+        // Room posts: one anonymous packet to the room's board.
+        for i in 0..self.state.room_out.len() {
+            if self.mix_queue.len() >= MIX_QUEUE_MAX {
+                break;
+            }
+            let Some((board, id)) = self.state.room_out[i].post.clone() else { continue };
+            let mixes = self.pick_mixes();
+            if let Some(pkt) = mix::build(&mixes, &board, id, &self.state.room_out[i].env, self.hop_delay) {
+                self.mix_queue.push_back(pkt);
+                self.state.room_out[i].post = None;
+                changed = true;
+            }
+        }
         for i in 0..self.state.outbox.len() {
             if self.mix_queue.len() >= MIX_QUEUE_MAX {
                 break;
@@ -623,11 +692,20 @@ impl App {
                 mix::fetch(p.clone(), chunk.to_vec(), self.tx.clone());
             }
         }
+        for r in &self.state.rooms {
+            if let Some(b) = &r.board {
+                mix::fetch_board(b.clone(), r.id(), r.cursor, self.tx.clone());
+            }
+        }
     }
 
     // ---------- commands ----------
 
     fn command(&mut self, line: &str) {
+        if let Some(Pending::TextImport(lines)) = self.pending.take() {
+            self.pending = self.text_in_line(lines, line).map(Pending::TextImport);
+            return;
+        }
         if let Some(Pending::DestroyProfile) = self.pending.take() {
             if line == "EVET" {
                 if let Some(v) = self.vault.take() {
@@ -657,7 +735,22 @@ impl App {
         let cmd = it.next().unwrap_or("").to_lowercase();
         let args: Vec<&str> = it.collect();
         match cmd.as_str() {
-            "yardim" | "help" | "?" => println!("{HELP}"),
+            "yardim" | "help" | "?" => self.cmd_help(&args),
+            "basla" | "start" => self.cmd_start(),
+            "durum" | "status" => self.cmd_status(),
+            "ara" | "search" => self.cmd_search(&args),
+            "zil" | "bell" => self.cmd_bell(&args),
+            "oda-yap" | "room-new" => self.cmd_room_new(&args),
+            "oda-katil" | "room-join" => self.cmd_room_join(&args),
+            "oda" | "room" => self.cmd_room_select(&args),
+            "odalar" | "rooms" => self.cmd_rooms(),
+            "oda-kod" | "room-code" => self.cmd_room_code(&args),
+            "oda-ayril" | "room-leave" => self.cmd_room_leave(&args),
+            "kimler" | "who" => self.cmd_who(&args),
+            "takma" | "nick" => self.cmd_nick(&args),
+            "klasor" | "folder" => self.cmd_folder(&args),
+            "metin" | "text" => self.cmd_text_out(),
+            "metin-al" | "text-in" => self.cmd_text_in(),
             "davet" | "invite" => self.cmd_invite(),
             "kabul" | "accept" => self.cmd_accept(&args),
             "onayla" | "confirm" => self.cmd_confirm(&args),
@@ -757,7 +850,7 @@ impl App {
                     self.state.contacts[ci].peer_route = Some(PeerRoute { provider, mailbox: r[64..].try_into().unwrap() });
                 }
                 self.queue(ci, Kind::Hello, Vec::new(), None);
-                self.current = Some(Chat::Contact(id));
+                self.select(Chat::Contact(id));
                 self.save();
                 self.sync();
                 println!("{name} eklendi ve seçildi. Güvenlik numarasını karşılaştırın: /guvenlik");
@@ -796,7 +889,7 @@ impl App {
                 if c.verified { "doğrulandı" } else { "DOĞRULANMADI" },
                 if c.session.ratchet.can_send() { "" } else { ", ilk mesaj bekleniyor" },
                 if waiting > 0 { format!(", {waiting} mesaj iletilmeyi bekliyor") } else { String::new() },
-                group.unwrap_or_default()
+                format!("{}{}", self.unread_of(Chat::Contact(c.id)), group.unwrap_or_default())
             );
         }
     }
@@ -805,7 +898,7 @@ impl App {
         let Some(name) = args.first() else { return println!("Kullanım: /sohbet <isim>") };
         match self.contact_by_name(name) {
             Some(ci) => {
-                self.current = Some(Chat::Contact(self.state.contacts[ci].id));
+                self.select(Chat::Contact(self.state.contacts[ci].id));
                 let c = &self.state.contacts[ci];
                 if !c.verified {
                     println!("Uyarı: {} doğrulanmadı. Güvenlik numarasını karşılaştırın: /guvenlik", c.name);
@@ -820,6 +913,9 @@ impl App {
         let n: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(50);
         if let Some(gi) = self.cur_group() {
             return self.group_history(gi, n);
+        }
+        if let Some(ri) = self.cur_room() {
+            return self.room_history(ri, n);
         }
         let Some(ci) = self.cur_contact() else { return println!("Önce /sohbet <isim>") };
         let c = &self.state.contacts[ci];
@@ -859,9 +955,9 @@ impl App {
     }
 
     fn cmd_timer(&mut self, args: &[&str]) {
-        let (ci, gi) = (self.cur_contact(), self.cur_group());
-        if ci.is_none() && gi.is_none() {
-            return println!("Önce /sohbet <isim> ya da /grup <isim>");
+        let (ci, gi, ri) = (self.cur_contact(), self.cur_group(), self.cur_room());
+        if ci.is_none() && gi.is_none() && ri.is_none() {
+            return println!("Önce /sohbet, /grup ya da /oda ile bir sohbet seç");
         }
         let Some(arg) = args.first() else { return println!("Kullanım: /sure <30s|10m|2h|1d|kapali>") };
         let timer = match *arg {
@@ -871,9 +967,10 @@ impl App {
                 None => return println!("! süre anlaşılmadı (örnek: 30s, 10m, 2h, 1d)"),
             },
         };
-        match (ci, gi) {
-            (Some(ci), _) => self.state.contacts[ci].timer = timer,
-            (_, Some(gi)) => self.state.groups[gi].timer = timer,
+        match (ci, gi, ri) {
+            (Some(ci), _, _) => self.state.contacts[ci].timer = timer,
+            (_, Some(gi), _) => self.state.groups[gi].timer = timer,
+            (_, _, Some(ri)) => self.state.rooms[ri].timer = timer,
             _ => {}
         }
         self.tick();
@@ -890,6 +987,12 @@ impl App {
                 println!("Bu işlem TÜM kişileri, anahtarları ve geçmişi kalıcı olarak siler. Geri alınamaz.");
                 println!("Onaylamak için büyük harflerle EVET yaz:");
                 self.pending = Some(Pending::DestroyProfile);
+            }
+            _ if self.cur_room().is_some() => {
+                let ri = self.cur_room().unwrap();
+                self.state.rooms[ri].history.clear();
+                self.save();
+                println!("Bu odanın geçmişi bu cihazdan silindi (diğer üyelerdeki kopyalar durur).");
             }
             _ if self.cur_group().is_some() => {
                 let gi = self.cur_group().unwrap();
@@ -1246,6 +1349,10 @@ fn main() {
         mix_queue: VecDeque::new(),
         hop_delay: args.hop_delay,
         tx: tx.clone(),
+        profile: args.profile.clone(),
+        unread: HashMap::new(),
+        folder_seen: HashMap::new(),
+        last_drop: None,
     };
 
     if args.lan {
@@ -1264,6 +1371,9 @@ fn main() {
         println!("Yerel ağ kapalı. Mesajlar mixnet (düğüm ekliyse) ya da /disa ve /ice ile dosya üzerinden taşınır.");
     }
     println!("{} kişi. Komutlar için /yardim.", app.state.contacts.len());
+    if app.state.contacts.is_empty() && app.state.rooms.is_empty() {
+        println!("İlk kez mi? Adım adım rehber için /basla yaz.");
+    }
 
     drop(pw);
     spawn_stdin(tx.clone());
@@ -1292,12 +1402,22 @@ fn main() {
                 continue;
             }
             Event::Tick => {
-                app.tick();
-                continue;
+                if !app.tick() {
+                    continue;
+                }
             }
             Event::MixTick => {
                 app.mix_tick();
                 continue;
+            }
+            Event::Board { board, envs, cursor } => {
+                if let Some(r) = app.state.rooms.iter_mut().find(|r| r.id() == board) {
+                    r.cursor = cursor;
+                }
+                if app.receive(envs) == 0 {
+                    app.save();
+                    continue;
+                }
             }
         }
         if app.quit {

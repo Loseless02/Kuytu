@@ -26,6 +26,7 @@ const STAGE_B: u8 = b'B';
 const INTRO_HEAD: usize = 16 + 8 + 8 + 3;
 const INTRO_CHUNK: usize = MAX_DATA - INTRO_HEAD;
 const PARTIAL_MAX: usize = 32;
+const HELD_MAX: usize = 200;
 
 #[derive(Serialize, Deserialize)]
 pub struct Group {
@@ -41,6 +42,9 @@ pub struct Group {
     pending: Vec<PendingIntro>,
     /// Pairing codes arriving in pieces.
     partial: Vec<Partial>,
+    /// My messages for members not reachable yet: sent once they are.
+    #[serde(default)]
+    held: Vec<([u8; 8], Vec<u8>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,7 +74,7 @@ struct PendingIntro {
 
 /// Resend an unanswered introduction this often: the other member may have
 /// got it before learning about the group (mixnet delivery has no order).
-const INTRO_RETRY: i64 = 120;
+const INTRO_RETRY: i64 = 30;
 
 #[derive(Serialize, Deserialize)]
 struct Partial {
@@ -217,8 +221,9 @@ impl App {
             timer: None,
             pending: Vec::new(),
             partial: Vec::new(),
+            held: Vec::new(),
         });
-        self.current = Some(Chat::Group(id));
+        self.select(Chat::Group(id));
         self.save();
         println!("#{name} kuruldu ve seçildi. Üye ekle: /grup-ekle {name} <kişi>");
     }
@@ -298,11 +303,12 @@ impl App {
         for g in &self.state.groups {
             let linked = g.members.iter().filter(|m| self.sendable(m.contact).is_some()).count();
             println!(
-                "  #{:<19} {} üye{}{}",
+                "  #{:<19} {} üye{}{}{}",
                 sanitize(&g.name),
                 g.members.len() + 1,
                 if g.is_admin() { ", kurucu sensin" } else { "" },
-                if linked < g.members.len() { format!(", {}/{} bağlı", linked, g.members.len()) } else { String::new() }
+                if linked < g.members.len() { format!(", {}/{} bağlı", linked, g.members.len()) } else { String::new() },
+                self.unread_of(Chat::Group(g.id))
             );
         }
     }
@@ -310,7 +316,7 @@ impl App {
     pub(crate) fn cmd_group_select(&mut self, args: &[&str]) {
         let Some(name) = args.first() else { return println!("Kullanım: /grup <isim>") };
         let Some(gi) = self.group_by_name(name.trim_start_matches('#')) else { return println!("! '{name}' grubu yok") };
-        self.current = Some(Chat::Group(self.state.groups[gi].id));
+        self.select(Chat::Group(self.state.groups[gi].id));
         self.cmd_history(&["10"]);
     }
 
@@ -336,20 +342,26 @@ impl App {
 
     pub(crate) fn send_group_text(&mut self, gi: usize, text: &str) {
         let gid = self.state.groups[gi].id;
-        let targets: Vec<(String, Option<usize>)> =
-            self.state.groups[gi].members.iter().map(|m| (m.name.clone(), self.sendable(m.contact))).collect();
+        let targets: Vec<([u8; 8], String, Option<usize>)> =
+            self.state.groups[gi].members.iter().map(|m| (m.mid, m.name.clone(), self.sendable(m.contact))).collect();
         if targets.is_empty() {
             return println!("Grupta henüz kimse yok. /grup-ekle ile ekle.");
         }
-        let missing: Vec<String> = targets.iter().filter(|t| t.1.is_none()).map(|t| sanitize(&t.0)).collect();
+        let missing: Vec<String> = targets.iter().filter(|t| t.2.is_none()).map(|t| sanitize(&t.1)).collect();
         for part in crate::envelope::split_text_max(text, MAX_DATA - 16) {
             let mut d = gid.to_vec();
             d.extend_from_slice(part.as_bytes());
-            let out_ids = targets.iter().filter_map(|t| self.queue(t.1?, Kind::GroupText, d.clone(), None)).collect();
-            self.state.groups[gi].history.push(GMsg { from: None, text: part, ts: now(), out_ids });
+            let out_ids = targets.iter().filter_map(|t| self.queue(t.2?, Kind::GroupText, d.clone(), None)).collect();
+            let g = &mut self.state.groups[gi];
+            for t in targets.iter().filter(|t| t.2.is_none()) {
+                if g.held.len() < HELD_MAX {
+                    g.held.push((t.0, d.clone()));
+                }
+            }
+            g.history.push(GMsg { from: None, text: part, ts: now(), out_ids });
         }
         if !missing.is_empty() {
-            println!("({} henüz eşleşmedi; bu mesajı almayacak)", missing.join(", "));
+            println!("({} ile bağlantı henüz kurulmadı; kurulunca iletilecek)", missing.join(", "));
         }
         self.save();
         self.sync();
@@ -384,6 +396,29 @@ impl App {
             self.state.groups[gi].pending.push(PendingIntro { mid, invite, sent: now() });
             self.send_intro(gi, mid, STAGE_A, &body);
         }
+    }
+
+    /// Called from tick: send held messages to members who became reachable.
+    pub(crate) fn flush_held(&mut self) -> bool {
+        let mut ready = Vec::new();
+        for (gi, g) in self.state.groups.iter().enumerate() {
+            for (i, (mid, _)) in g.held.iter().enumerate() {
+                let cid = g.member(*mid).and_then(|m| g.members[m].contact);
+                if let Some(ci) = self.sendable(cid) {
+                    ready.push((gi, i, ci));
+                }
+            }
+        }
+        for (gi, i, ci) in ready.iter().rev() {
+            let (_, d) = self.state.groups[*gi].held.remove(*i);
+            self.queue(*ci, Kind::GroupText, d, None);
+        }
+        // Drop held messages for members who left.
+        for g in &mut self.state.groups {
+            let mids: Vec<[u8; 8]> = g.members.iter().map(|m| m.mid).collect();
+            g.held.retain(|h| mids.contains(&h.0));
+        }
+        !ready.is_empty()
     }
 
     /// Called from tick: resend introductions nobody answered yet.
@@ -440,10 +475,11 @@ impl App {
                 let Some(gi) = self.group_by_id(&d[..16]) else { return };
                 let Some(mi) = self.state.groups[gi].member_by_contact(cid) else { return };
                 let text = String::from_utf8_lossy(&d[16..]).into_owned();
+                let bell = self.mark_unread(Chat::Group(self.state.groups[gi].id));
                 let g = &mut self.state.groups[gi];
                 let mid = g.members[mi].mid;
                 let ts = now();
-                println!("\r[{}] #{}/{}: {}", crate::fmt_time(ts), sanitize(&g.name), sanitize(&g.members[mi].name), sanitize(&text));
+                println!("\r[{}] #{}/{}: {}{}", crate::fmt_time(ts), sanitize(&g.name), sanitize(&g.members[mi].name), sanitize(&text), bell);
                 g.history.push(GMsg { from: Some(mid), text, ts, out_ids: Vec::new() });
             }
             Kind::GroupLeave => {
@@ -501,6 +537,7 @@ impl App {
                     timer: None,
                     pending: Vec::new(),
                     partial: Vec::new(),
+                    held: Vec::new(),
                 });
                 println!("\r* {from_name} seni #{} grubuna ekledi. Seçmek için: /grup {}", sanitize(&name), name);
                 self.state.groups.len() - 1
