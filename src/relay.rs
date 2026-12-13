@@ -127,7 +127,8 @@ pub fn run(args: RelayArgs) -> std::io::Result<()> {
 
     println!("kuytu relay {} — karıştırıcı düğüm + posta kutusu", env!("CARGO_PKG_VERSION"));
     println!("Dinleniyor: {bound}   Duyurulan adres: {advertised}");
-    println!("Düğüm kodu (istemcilerde: /dugum <kod>, posta kutusu için: /kutu <kod>):\n\n  {}\n", desc.code());
+    crate::style::init();
+    println!("Düğüm kodu (istemcilerde: /dugum <kod>, posta kutusu için: /kutu <kod>):\n{}", crate::style::code(&desc.code()));
     println!("Bu düğüm paket kaydı tutmaz; yalnızca dakikada bir toplam sayılar yazılır.");
 
     std::thread::spawn(move || scheduler(rx));
@@ -331,7 +332,7 @@ fn stats_loop(sh: Arc<Shared>) {
         );
         // Loops sent in the last minute may still be in flight; only a big gap counts.
         if sent >= 20 && back * 2 < sent {
-            println!("! Döngü paketlerinin yarısından fazlası dönmedi: bir düğüm trafiği tutuyor ya da atıyor olabilir.");
+            crate::style::err(&format!("Döngü paketlerinin yarısından fazlası dönmedi: bir düğüm trafiği tutuyor ya da atıyor olabilir."));
         }
     }
 }

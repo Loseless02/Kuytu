@@ -204,10 +204,10 @@ impl App {
     pub(crate) fn cmd_group_new(&mut self, args: &[&str]) {
         let Some(name) = args.first() else { return println!("Kullanım: /grup-yap <isim>") };
         if name.is_empty() || name.chars().count() > 32 || name.chars().any(|c| c.is_control()) {
-            return println!("! grup adı 1-32 karakter olmalı, boşluk içermemeli");
+            return crate::style::err(&format!("grup adı 1-32 karakter olmalı, boşluk içermemeli"));
         }
         if self.group_by_name(name).is_some() {
-            return println!("! '{name}' adında bir grup zaten var");
+            return crate::style::err(&format!("'{name}' adında bir grup zaten var"));
         }
         let my_mid = crypto::random_bytes();
         let id = crypto::random_bytes();
@@ -230,21 +230,21 @@ impl App {
 
     pub(crate) fn cmd_group_add(&mut self, args: &[&str]) {
         let [gname, cname] = args else { return println!("Kullanım: /grup-ekle <grup> <kişi>") };
-        let Some(gi) = self.group_by_name(gname) else { return println!("! '{gname}' grubu yok") };
-        let Some(ci) = self.contact_by_name(cname) else { return println!("! '{cname}' bulunamadı") };
+        let Some(gi) = self.group_by_name(gname) else { return crate::style::err(&format!("'{gname}' grubu yok")) };
+        let Some(ci) = self.contact_by_name(cname) else { return crate::style::err(&format!("'{cname}' bulunamadı")) };
         let g = &self.state.groups[gi];
         if !g.is_admin() {
-            return println!("! Bu grupta yalnızca kuran kişi üye ekleyebilir.");
+            return crate::style::err(&format!("Bu grupta yalnızca kuran kişi üye ekleyebilir."));
         }
         let cid = self.state.contacts[ci].id;
         if g.member_by_contact(cid).is_some() {
             return println!("{cname} zaten grupta.");
         }
         if g.members.len() + 1 >= MAX_MEMBERS {
-            return println!("! Bir grupta en fazla {MAX_MEMBERS} kişi olabilir.");
+            return crate::style::err(&format!("Bir grupta en fazla {MAX_MEMBERS} kişi olabilir."));
         }
         if !self.state.contacts[ci].session.ratchet.can_send() {
-            return println!("! {cname} ile bağlantı henüz kurulmadı (ilk mesaj bekleniyor).");
+            return crate::style::err(&format!("{cname} ile bağlantı henüz kurulmadı (ilk mesaj bekleniyor)."));
         }
         let name = self.state.contacts[ci].name.clone();
         let mid = crypto::random_bytes();
@@ -257,12 +257,12 @@ impl App {
 
     pub(crate) fn cmd_group_kick(&mut self, args: &[&str]) {
         let [gname, mname] = args else { return println!("Kullanım: /grup-cikar <grup> <üye>") };
-        let Some(gi) = self.group_by_name(gname) else { return println!("! '{gname}' grubu yok") };
+        let Some(gi) = self.group_by_name(gname) else { return crate::style::err(&format!("'{gname}' grubu yok")) };
         if !self.state.groups[gi].is_admin() {
-            return println!("! Bu grupta yalnızca kuran kişi üye çıkarabilir.");
+            return crate::style::err(&format!("Bu grupta yalnızca kuran kişi üye çıkarabilir."));
         }
         let Some(mi) = self.state.groups[gi].members.iter().position(|m| m.name.eq_ignore_ascii_case(mname)) else {
-            return println!("! '{mname}' bu grupta değil (üyeler: /uyeler {gname})");
+            return crate::style::err(&format!("'{mname}' bu grupta değil (üyeler: /uyeler {gname})"));
         };
         let m = self.state.groups[gi].members.remove(mi);
         // The removed member gets the new list too, sees they're out, and drops the group.
@@ -274,7 +274,7 @@ impl App {
 
     pub(crate) fn cmd_group_leave(&mut self, args: &[&str]) {
         let Some(gname) = args.first() else { return println!("Kullanım: /grup-ayril <grup>") };
-        let Some(gi) = self.group_by_name(gname) else { return println!("! '{gname}' grubu yok") };
+        let Some(gi) = self.group_by_name(gname) else { return crate::style::err(&format!("'{gname}' grubu yok")) };
         let g = &self.state.groups[gi];
         let gid = g.id;
         // Admin leaving closes the group for everyone; a member tells only the admin,
@@ -315,7 +315,7 @@ impl App {
 
     pub(crate) fn cmd_group_select(&mut self, args: &[&str]) {
         let Some(name) = args.first() else { return println!("Kullanım: /grup <isim>") };
-        let Some(gi) = self.group_by_name(name.trim_start_matches('#')) else { return println!("! '{name}' grubu yok") };
+        let Some(gi) = self.group_by_name(name.trim_start_matches('#')) else { return crate::style::err(&format!("'{name}' grubu yok")) };
         self.select(Chat::Group(self.state.groups[gi].id));
         self.cmd_history(&["10"]);
     }
@@ -479,7 +479,8 @@ impl App {
                 let g = &mut self.state.groups[gi];
                 let mid = g.members[mi].mid;
                 let ts = now();
-                println!("\r[{}] #{}/{}: {}{}", crate::fmt_time(ts), sanitize(&g.name), sanitize(&g.members[mi].name), sanitize(&text), bell);
+                let line = crate::style::chat_line(&crate::fmt_time(ts), Some(crate::style::group_tag(&sanitize(&g.name))), &sanitize(&g.members[mi].name), false, &sanitize(&text));
+                println!("\r{line}{bell}");
                 g.history.push(GMsg { from: Some(mid), text, ts, out_ids: Vec::new() });
             }
             Kind::GroupLeave => {
@@ -490,10 +491,10 @@ impl App {
                 if g.is_admin() {
                     let m = self.state.groups[gi].members.remove(mi);
                     self.broadcast_state(gi, None);
-                    println!("\r* {} #{gname} grubundan ayrıldı.", sanitize(&m.name));
+                    crate::style::note(&format!("{} #{gname} grubundan ayrıldı.", sanitize(&m.name)));
                 } else if g.members[mi].mid == g.admin_mid {
                     self.drop_group(gi);
-                    println!("\r* #{gname} grubu kurucusu tarafından kapatıldı.");
+                    crate::style::note(&format!("#{gname} grubu kurucusu tarafından kapatıldı."));
                 }
             }
             Kind::GroupIntro => self.on_intro(cid, d),
@@ -539,14 +540,14 @@ impl App {
                     partial: Vec::new(),
                     held: Vec::new(),
                 });
-                println!("\r* {from_name} seni #{} grubuna ekledi. Seçmek için: /grup {}", sanitize(&name), name);
+                crate::style::note(&format!("{from_name} seni #{} grubuna ekledi. Seçmek için: /grup {}", sanitize(&name), name));
                 self.state.groups.len() - 1
             }
         };
         if !st.members.iter().any(|m| m.0 == st.you) {
             let gname = sanitize(&self.state.groups[gi].name);
             self.drop_group(gi);
-            return println!("\r* #{gname} grubundan çıkarıldın.");
+            return crate::style::note(&format!("#{gname} grubundan çıkarıldın."));
         }
         // Remove members no longer listed.
         let gid = st.gid;
@@ -558,7 +559,7 @@ impl App {
             gone
         };
         for m in gone {
-            println!("\r* {} #{} grubundan çıktı.", sanitize(&m.name), sanitize(&self.state.groups[gi].name));
+            crate::style::note(&format!("{} #{} grubundan çıktı.", sanitize(&m.name), sanitize(&self.state.groups[gi].name)));
             self.drop_group_contact(gid, m.contact);
         }
         // Add new ones.
@@ -652,7 +653,7 @@ impl App {
             }
             _ => return,
         }
-        println!("\r* #{}: {} ile doğrudan şifreli bağlantı kuruldu.", sanitize(&gname), sanitize(&member_name));
+        crate::style::note(&format!("#{}: {} ile doğrudan şifreli bağlantı kuruldu.", sanitize(&gname), sanitize(&member_name)));
     }
 
     fn add_group_contact(&mut self, member: &str, group: &str, gid: [u8; 16], session: pairing::Session) -> [u8; 8] {
@@ -683,11 +684,11 @@ impl App {
             };
             let mark = if m.from.is_none() {
                 let open = m.out_ids.iter().filter(|id| self.state.outbox.iter().any(|o| o.msgid == **id)).count();
-                if open == 0 { " ✓".to_string() } else { format!(" … ({}/{})", m.out_ids.len() - open, m.out_ids.len()) }
+                crate::style::mark(open == 0, &format!(" ({}/{})", m.out_ids.len() - open, m.out_ids.len()))
             } else {
                 String::new()
             };
-            println!("[{}] {}: {}{}", crate::fmt_time(m.ts), who, sanitize(&m.text), mark);
+            println!("{}{}", crate::style::chat_line(&crate::fmt_time(m.ts), None, &who, m.from.is_none(), &sanitize(&m.text)), mark);
         }
     }
 }

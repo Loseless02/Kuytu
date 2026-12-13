@@ -13,7 +13,9 @@ En sık kullanılanlar:
   /kisiler  /gruplar  /odalar listeler (okunmamış sayısıyla)
   /durum                      bağlantılar ve bekleyen mesajlar
   /ara <kelime>               tüm geçmişte ara
+  /guncelle                   yeni sürüm var mı? (notlar: /guncelle notlar)
   /cikis                      çık, ekranı temizle
+
 Seçili sohbette '/' ile başlamayan her satır mesaj olarak gider. '/' ile başlayan mesaj: //metin";
 
 const KISILER: &str = "\
@@ -90,6 +92,8 @@ Güvenlik:
                                       sessizce yok edilir, boş profil açılır
   /zil [ac|kapali]                    başka sohbetten mesaj gelince zil (/bell)
   /temizle                            ekranı ve kaydırma geçmişini temizle (/clear)
+  /guncelle [notlar|kur]              imzalı yeni sürümü göster, kur, yeniden başlat (/update)
+
 Eşleşme X25519 + ML-KEM-768 (kuantuma dayanıklı hibrit); mesajlar Double Ratchet.";
 
 const BASLA: &str = "\
@@ -97,12 +101,17 @@ Hızlı başlangıç
 1. Bir arkadaşınla eşleş. Sen: /davet  ->  çıkan kodu ona ilet (her kanaldan olur).
    O: /kabul <kod> senin_adin  ->  çıkan yanıt kodunu sana iletir.
    Sen: /onayla <yanıt> onun_adi
+
 2. Doğrula: ikiniz de /guvenlik yazın; 60 haneli numarayı telefonda ya da yüz yüze okuyun.
    Aynıysa: /dogrula <isim>. Böylece araya kimse girmemiş olur.
+
 3. Yaz: /sohbet <isim>, sonra yazdığın her satır gider. (✓ = ulaştı, … = yolda)
+
 4. Bağlantı: aynı ağdaysanız kendiliğinden olur. Değilseniz: /yardim baglanti
    (en kolayı: ikinizin de eriştiği bir klasör, /klasor <yol>; en gizlisi: mixnet).
+
 5. Birkaç kişi: /oda-yap <isim> (kodla katılınır) ya da /grup-yap <isim> (kişilerinle).
+
 Her şey: /yardim hepsi";
 
 impl App {
@@ -119,17 +128,17 @@ impl App {
             Some("guvenlik" | "security") => GUVENLIK,
             Some("hepsi" | "all") => {
                 for t in [HELP, KISILER, GRUP, ODA, BAGLANTI, MIXNET, GUVENLIK] {
-                    println!("{t}\n");
+                    println!("{}\n", crate::style::help(t));
                 }
                 return;
             }
             Some(_) => "Böyle bir konu yok. Konular: baslangic, kisiler, grup, oda, baglanti, mixnet, guvenlik, hepsi",
         };
-        println!("{text}");
+        println!("{}", crate::style::help(text));
     }
 
     pub(crate) fn cmd_start(&self) {
-        println!("{BASLA}");
+        println!("{}", crate::style::help(BASLA));
     }
 
     pub(crate) fn bell_for(&self, is_current: bool) -> &'static str {

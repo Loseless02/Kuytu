@@ -196,9 +196,9 @@ impl App {
             let rname = sanitize(&self.state.rooms[ri].name);
             let who = format!("{}#{}", m.nick, tag_hex(&m.tag));
             match m.kind {
-                M_TEXT => println!("\r[{}] ~{}/{}: {}{}", fmt_time(ts), rname, who, sanitize(&m.text), bell),
-                M_JOIN => println!("\r* ~{rname}: {who} odaya katıldı"),
-                _ => println!("\r* ~{rname}: {who} odadan ayrıldı"),
+                M_TEXT => println!("\r{}{}", crate::style::chat_line(&fmt_time(ts), Some(crate::style::room_tag(&rname)), &who, false, &sanitize(&m.text)), bell),
+                M_JOIN => crate::style::note(&format!("~{rname}: {who} odaya katıldı")),
+                _ => crate::style::note(&format!("~{rname}: {who} odadan ayrıldı")),
             }
             self.state.rooms[ri].history.push(RMsg { nick: m.nick, tag: m.tag, text: m.text, ts, out: false, kind: m.kind });
             return true;
@@ -212,10 +212,10 @@ impl App {
         let Some(name) = args.first() else { return println!("Kullanım: /oda-yap <isim>") };
         let name = name.trim_start_matches('~');
         if name.is_empty() || name.chars().count() > 32 {
-            return println!("! oda adı 1-32 karakter olmalı");
+            return crate::style::err(&format!("oda adı 1-32 karakter olmalı"));
         }
         if self.room_by_name(name).is_some() {
-            return println!("! '{name}' adında bir oda zaten var");
+            return crate::style::err(&format!("'{name}' adında bir oda zaten var"));
         }
         let room = Room {
             name: name.to_string(),
@@ -231,7 +231,7 @@ impl App {
         self.select(Chat::Room(room.id()));
         self.state.rooms.push(room);
         self.save();
-        println!("~{name} kuruldu ve seçildi. Oda kodu (katılacaklara ver, /oda-katil ile girecekler):\n\n  {code}\n");
+        println!("~{name} kuruldu ve seçildi. {} (katılacaklara ver, /oda-katil ile girecekler):\n{}", crate::style::bold("Oda kodu"), crate::style::code(&code));
         println!("Kodu alan herkes odayı okuyup yazabilir: kodu yalnızca güvendiğin kanaldan ver.");
         if mixnet {
             println!("Oda panosu posta kutunun relay'inde; mesajlar mixnet üzerinden de taşınır.");
@@ -248,14 +248,14 @@ impl App {
         }
         let name = name.trim_start_matches('~');
         if name.is_empty() || name.chars().count() > 32 {
-            return println!("! oda adı 1-32 karakter olmalı");
+            return crate::style::err(&format!("oda adı 1-32 karakter olmalı"));
         }
         if self.room_by_name(name).is_some() {
-            return println!("! '{name}' adında bir oda zaten var");
+            return crate::style::err(&format!("'{name}' adında bir oda zaten var"));
         }
         let body = match decode_code(&code.join(""), KIND_ROOM, &[33, 33 + 64]) {
             Ok(b) => b,
-            Err(e) => return println!("! {e}"),
+            Err(e) => return crate::style::err(&format!("{e}")),
         };
         let room = Room {
             name: name.to_string(),
@@ -292,7 +292,7 @@ impl App {
 
     pub(crate) fn cmd_room_select(&mut self, args: &[&str]) {
         let Some(name) = args.first() else { return println!("Kullanım: /oda <isim>") };
-        let Some(ri) = self.room_by_name(name) else { return println!("! '{name}' odası yok") };
+        let Some(ri) = self.room_by_name(name) else { return crate::style::err(&format!("'{name}' odası yok")) };
         self.select(Chat::Room(self.state.rooms[ri].id()));
         self.cmd_history(&["15"]);
     }
@@ -317,12 +317,12 @@ impl App {
             None => self.cur_room(),
         };
         let Some(ri) = ri else { return println!("Kullanım: /oda-kod <oda>") };
-        println!("~{} oda kodu:\n\n  {}\n", self.state.rooms[ri].name, self.state.rooms[ri].code());
+        println!("~{} oda kodu:\n{}", self.state.rooms[ri].name, crate::style::code(&self.state.rooms[ri].code()));
     }
 
     pub(crate) fn cmd_room_leave(&mut self, args: &[&str]) {
         let Some(name) = args.first() else { return println!("Kullanım: /oda-ayril <oda>") };
-        let Some(ri) = self.room_by_name(name) else { return println!("! '{name}' odası yok") };
+        let Some(ri) = self.room_by_name(name) else { return crate::style::err(&format!("'{name}' odası yok")) };
         self.room_send(ri, M_LEAVE, "");
         let r = self.state.rooms.remove(ri);
         if self.current == Some(Chat::Room(r.id())) {
@@ -378,9 +378,9 @@ impl App {
         for m in r.history.iter().rev().take(n).rev() {
             let who = if m.out { "ben".to_string() } else { format!("{}#{}", m.nick, tag_hex(&m.tag)) };
             match m.kind {
-                M_TEXT => println!("[{}] {}: {}", fmt_time(m.ts), who, sanitize(&m.text)),
-                M_JOIN => println!("[{}] * {} katıldı", fmt_time(m.ts), who),
-                _ => println!("[{}] * {} ayrıldı", fmt_time(m.ts), who),
+                M_TEXT => println!("{}", crate::style::chat_line(&fmt_time(m.ts), None, &who, m.out, &sanitize(&m.text))),
+                M_JOIN => println!("{}", crate::style::dim(&format!("[{}] • {who} katıldı", fmt_time(m.ts)))),
+                _ => println!("{}", crate::style::dim(&format!("[{}] • {who} ayrıldı", fmt_time(m.ts)))),
             }
         }
     }

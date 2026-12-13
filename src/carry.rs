@@ -31,7 +31,7 @@ impl App {
             Some(_) => {
                 let path = PathBuf::from(args.join(" "));
                 if let Err(e) = std::fs::create_dir_all(&path) {
-                    return println!("! klasör açılamadı: {e}");
+                    return crate::style::err(&format!("klasör açılamadı: {e}"));
                 }
                 self.state.folder = Some(path.clone());
                 self.last_drop = None;
@@ -119,7 +119,7 @@ impl App {
         }
         match BASE64.decode(line.as_bytes()) {
             Ok(b) if b.len() == ENVELOPE_LEN => lines.push(b),
-            _ => println!("! bu satır bir Kuytu zarfı değil, atlandı"),
+            _ => crate::style::err(&format!("bu satır bir Kuytu zarfı değil, atlandı")),
         }
         Some(lines)
     }

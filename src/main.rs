@@ -9,6 +9,8 @@ mod ratchet;
 mod relay;
 mod rooms;
 mod store;
+mod style;
+mod update;
 mod ui;
 #[cfg(test)]
 mod tests;
@@ -209,6 +211,8 @@ struct App {
     failed: HashMap<[u8; 32], Instant>,
     pending: Option<Pending>,
     quit: bool,
+    /// Set by /guncelle kur: start the new exe after saving.
+    restart: bool,
     mix_queue: VecDeque<(SocketAddr, Vec<u8>)>,
     hop_delay: Duration,
     tx: Sender<Event>,
@@ -231,7 +235,7 @@ fn fmt_time(ts: i64) -> String {
 
 /// Text from a peer is never trusted with the terminal: control characters,
 /// ANSI escapes and bidi overrides could rewrite the screen or fake messages.
-fn sanitize(s: &str) -> String {
+pub(crate) fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| {
             let cp = c as u32;
@@ -280,9 +284,16 @@ impl App {
             (_, _, Some(ri)) => format!("~{}", self.state.rooms[ri].name),
             _ => String::new(),
         };
+        let name = match (self.cur_contact(), self.cur_group(), self.cur_room()) {
+            (Some(_), _, _) => style::green(&name),
+            (_, Some(_), _) => style::blue(&name),
+            (_, _, Some(_)) => style::magenta(&name),
+            _ => name,
+        };
         let unread = self.unread_total();
-        let badge = if unread > 0 { format!(" ({unread} yeni)") } else { String::new() };
-        print!("kuytu{}{}{}> ", if name.is_empty() { "" } else { ":" }, name, badge);
+        let badge = if unread > 0 { style::yellow(&format!(" ({unread} yeni)")) } else { String::new() };
+        let sep = if self.current.is_some() { style::dim(":") } else { String::new() };
+        print!("{}{}{}{}{} ", style::cyan("kuytu"), sep, style::bold(&name), badge, style::bold(">"));
         let _ = std::io::stdout().flush();
     }
 
@@ -337,7 +348,7 @@ impl App {
         let Some(v) = &self.vault else { return };
         let json = Zeroizing::new(serde_json::to_vec(&self.state).expect("state serializes"));
         if let Err(e) = v.save(&json) {
-            println!("! profil kaydedilemedi: {e}");
+            crate::style::err(&format!("profil kaydedilemedi: {e}"));
         }
     }
 
@@ -392,7 +403,7 @@ impl App {
                 Some(msgid) => {
                     self.state.contacts[ci].history.push(Msg { out: true, text: part, ts: now(), msgid, delivered: false })
                 }
-                None => println!("! şifrelenemedi"),
+                None => crate::style::err(&format!("şifrelenemedi")),
             }
         }
         self.save();
@@ -485,7 +496,7 @@ impl App {
                 // timestamp would otherwise dodge the disappearing-message timer.
                 let ts = now();
                 let bell = self.mark_unread(Chat::Contact(self.state.contacts[ci].id));
-                println!("\r[{}] {}: {}{}", fmt_time(ts), name, sanitize(&text), bell);
+                println!("\r{}{}", style::chat_line(&fmt_time(ts), None, &name, false, &sanitize(&text)), bell);
                 self.state.contacts[ci].history.push(Msg { out: false, text, ts, msgid: p.msgid, delivered: true });
             }
             Kind::Ack => {
@@ -498,19 +509,19 @@ impl App {
                 }
                 return;
             }
-            Kind::Hello => println!("\r* {name} ile bağlantı kuruldu. Artık yazabilirsin."),
+            Kind::Hello => crate::style::note(&format!("{name} ile bağlantı kuruldu. Artık yazabilirsin.")),
             Kind::Route => {
                 let route = (p.data.len() == pairing::ROUTE_LEN)
                     .then(|| NodeDesc::from_bytes(&p.data[..64]).map(|n| (n, p.data[64..96].try_into().unwrap())))
                     .flatten();
                 if let Some((provider, mailbox)) = route {
                     self.state.contacts[ci].peer_route = Some(PeerRoute { provider, mailbox });
-                    println!("\r* {name} mixnet üzerinden ulaşılabilir.");
+                    crate::style::note(&format!("{name} mixnet üzerinden ulaşılabilir."));
                 }
             }
             Kind::WipeRequest => {
                 self.state.contacts[ci].history.clear();
-                println!("\r* {name} sohbet geçmişinin silinmesini istedi; bu cihazdaki geçmiş silindi.");
+                crate::style::note(&format!("{name} sohbet geçmişinin silinmesini istedi; bu cihazdaki geçmiş silindi."));
             }
             Kind::GroupState | Kind::GroupText | Kind::GroupIntro | Kind::GroupLeave => {
                 // Ack first: handling may remove this contact (group ended).
@@ -711,7 +722,7 @@ impl App {
                 if let Some(v) = self.vault.take() {
                     match v.destroy() {
                         Ok(()) => println!("Profil yok edildi. Tüm kişiler, anahtarlar ve geçmiş silindi."),
-                        Err(e) => println!("! profil silinemedi: {e}"),
+                        Err(e) => crate::style::err(&format!("profil silinemedi: {e}")),
                     }
                 }
                 self.state = State::default();
@@ -759,6 +770,7 @@ impl App {
             "gecmis" | "history" => self.cmd_history(&args),
             "guvenlik" | "safety" => self.cmd_safety(&args),
             "dogrula" | "verify" => self.cmd_verify(&args),
+            "guncelle" | "update" => self.cmd_update(&args),
             "sure" | "timer" => self.cmd_timer(&args),
             "sil" | "wipe" => self.cmd_wipe(&args),
             "kisi-sil" | "remove" => self.cmd_remove(&args),
@@ -792,7 +804,7 @@ impl App {
         let code = pairing::encode_code(&body);
         self.state.invites.push(inv);
         self.save();
-        println!("Davet kodu (karşı tarafa ver, o /kabul ile girecek):\n\n  {code}\n");
+        println!("{} (karşı tarafa ver, o /kabul ile girecek):\n{}", style::bold("Davet kodu"), style::code(&code));
         println!("Kod sadece açık anahtar içerir; her kanaldan gönderilebilir. Eşleşmeden sonra");
         println!("güvenlik numarasını yüz yüze ya da sesli karşılaştırın (/guvenlik). 7 gün geçerli.");
     }
@@ -803,7 +815,7 @@ impl App {
             return println!("Kullanım: /kabul <kod> <isim>");
         }
         if let Err(e) = self.check_name(name) {
-            return println!("! {e}");
+            return crate::style::err(&format!("{e}"));
         }
         let (my_mailbox, route) = self.new_route();
         match pairing::accept(&code.join(""), route) {
@@ -813,13 +825,13 @@ impl App {
                 self.state.contacts[ci].my_mailbox = my_mailbox;
                 self.state.contacts[ci].route_shared = self.state.provider.clone();
                 self.save();
-                println!("Yanıt kodu (davet edene ver, o /onayla ile girecek):\n\n  {code_b}\n");
+                println!("{} (davet edene ver, o /onayla ile girecek):\n{}", style::bold("Yanıt kodu"), style::code(&code_b));
                 if route.is_some() {
                     println!("Kodun içinde posta kutun şifreli olarak var; ilk mesaj mixnet'ten gelebilir.");
                 }
                 println!("{name} eklendi. Davet eden onaylayınca ilk mesaj gelir, sonra yazabilirsin.");
             }
-            Err(e) => println!("! {e}"),
+            Err(e) => crate::style::err(&format!("{e}")),
         }
     }
 
@@ -829,15 +841,15 @@ impl App {
             return println!("Kullanım: /onayla <kod> <isim>");
         }
         if let Err(e) = self.check_name(name) {
-            return println!("! {e}");
+            return crate::style::err(&format!("{e}"));
         }
         let code = match pairing::decode_code_b(&code.join("")) {
             Ok(b) => b,
-            Err(e) => return println!("! {e}"),
+            Err(e) => return crate::style::err(&format!("{e}")),
         };
         let found = self.state.invites.iter().position(|inv| pairing::b_matches(&code, inv));
         let Some(i) = found else {
-            return println!("! Bu yanıt kodu bekleyen davetlerinden hiçbirine ait değil (davetler 7 gün geçerli).");
+            return crate::style::err(&format!("Bu yanıt kodu bekleyen davetlerinden hiçbirine ait değil (davetler 7 gün geçerli)."));
         };
         match pairing::confirm(&self.state.invites[i], &code) {
             Ok((session, route)) => {
@@ -855,7 +867,7 @@ impl App {
                 self.sync();
                 println!("{name} eklendi ve seçildi. Güvenlik numarasını karşılaştırın: /guvenlik");
             }
-            Err(e) => println!("! {e}"),
+            Err(e) => crate::style::err(&format!("{e}")),
         }
     }
 
@@ -905,7 +917,7 @@ impl App {
                 }
                 self.cmd_history(&["10"]);
             }
-            None => println!("! '{name}' bulunamadı"),
+            None => crate::style::err(&format!("'{name}' bulunamadı")),
         }
     }
 
@@ -924,8 +936,8 @@ impl App {
         }
         for m in c.history.iter().rev().take(n).rev() {
             let who = if m.out { "ben" } else { c.name.as_str() };
-            let mark = if m.out { if m.delivered { " ✓" } else { " …" } } else { "" };
-            println!("[{}] {}: {}{}", fmt_time(m.ts), sanitize(who), sanitize(&m.text), mark);
+            let mark = if m.out { style::mark(m.delivered, "") } else { String::new() };
+            println!("{}{}", style::chat_line(&fmt_time(m.ts), None, &sanitize(who), m.out, &sanitize(&m.text)), mark);
         }
     }
 
@@ -964,7 +976,7 @@ impl App {
             "kapali" | "off" => None,
             s => match parse_duration(s) {
                 Some(d) => Some(d),
-                None => return println!("! süre anlaşılmadı (örnek: 30s, 10m, 2h, 1d)"),
+                None => return crate::style::err(&format!("süre anlaşılmadı (örnek: 30s, 10m, 2h, 1d)")),
             },
         };
         match (ci, gi, ri) {
@@ -1024,7 +1036,7 @@ impl App {
 
     fn cmd_remove(&mut self, args: &[&str]) {
         let Some(name) = args.first() else { return println!("Kullanım: /kisi-sil <isim>") };
-        let Some(ci) = self.contact_by_name(name) else { return println!("! '{name}' bulunamadı") };
+        let Some(ci) = self.contact_by_name(name) else { return crate::style::err(&format!("'{name}' bulunamadı")) };
         let c = self.state.contacts.remove(ci);
         self.state.outbox.retain(|o| o.contact != c.id);
         self.state.seen.retain(|s| s.contact != c.id);
@@ -1055,7 +1067,7 @@ impl App {
                 self.sync();
                 println!("{a} eklendi; her {} saniyede bir eşitlenecek.", TICK.as_secs());
             }
-            None => println!("! adres çözülemedi"),
+            None => crate::style::err(&format!("adres çözülemedi")),
         }
     }
 
@@ -1073,7 +1085,7 @@ impl App {
                     println!("Uyarı: {} düğüm var. Gerçek anonimlik için farklı kişilerin çalıştırdığı en az 3 düğüm gerekir.", self.state.nodes.len());
                 }
             }
-            Err(e) => println!("! {e}"),
+            Err(e) => crate::style::err(&format!("{e}")),
         }
     }
 
@@ -1115,7 +1127,7 @@ impl App {
                     println!("Posta kutun artık {} üzerinde. Kişilerine yeni adresin şifreli olarak bildiriliyor.", n.addr);
                     println!("Not: kutunun durduğu düğüm IP'ni ve kutularını görür (gönderenleri değil). En iyisi kendi relay'in.");
                 }
-                Err(e) => println!("! {e}"),
+                Err(e) => crate::style::err(&format!("{e}")),
             },
         }
     }
@@ -1157,7 +1169,7 @@ impl App {
                 data.len(),
                 real
             ),
-            Err(e) => println!("! yazılamadı: {e}"),
+            Err(e) => crate::style::err(&format!("yazılamadı: {e}")),
         }
     }
 
@@ -1170,17 +1182,16 @@ impl App {
                 let got = self.receive(envs);
                 println!("{total} zarf tarandı, {got} tanesi sana aitti.");
             }
-            Err(e) => println!("! okunamadı: {e}"),
+            Err(e) => crate::style::err(&format!("okunamadı: {e}")),
         }
     }
 }
 
 fn clear_screen() {
-    print!("\x1b[3J\x1b[2J\x1b[H");
-    let _ = std::io::stdout().flush();
+    style::clear_screen();
 }
 
-fn default_profile() -> PathBuf {
+pub(crate) fn default_profile() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("Kuytu").join("profile.kuytu");
     }
@@ -1283,8 +1294,10 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("relay") => relay_main(),
         Some("panik") | Some("duress") => panic_main(),
+        Some(s @ ("imzala" | "imza-anahtari")) => update::maintainer_main(s),
         _ => {}
     }
+    update::cleanup_old();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -1295,8 +1308,10 @@ fn main() {
     if let Some(p) = args.socks {
         let _ = mix::SOCKS.set(p);
     }
+    style::init();
+    style::clear_screen();
     let mut pw = PassReader::new();
-    println!("kuytu {} — sunucusuz, uçtan uca şifreli mesajlaşma", env!("CARGO_PKG_VERSION"));
+    style::banner(env!("CARGO_PKG_VERSION"));
     let (vault, state) = if Vault::exists(&args.profile) {
         let mut tries = 0;
         loop {
@@ -1335,6 +1350,10 @@ fn main() {
         new_profile(&args.profile, pass.as_bytes())
     };
 
+    // Unlocked: a clean page (passphrase prompts gone) with what is on.
+    if style::clear_screen() {
+        style::banner(env!("CARGO_PKG_VERSION"));
+    }
     let (tx, rx) = channel::<Event>();
     let mut app = App {
         state,
@@ -1346,6 +1365,7 @@ fn main() {
         failed: HashMap::new(),
         pending: None,
         quit: false,
+        restart: false,
         mix_queue: VecDeque::new(),
         hop_delay: args.hop_delay,
         tx: tx.clone(),
@@ -1358,25 +1378,48 @@ fn main() {
     if args.lan {
         match net::start_listener(args.port, tx.clone()) {
             Ok(p) => app.my_port = p,
-            Err(e) => println!("! dinleme başlatılamadı: {e}"),
+            Err(e) => crate::style::err(&format!("dinleme başlatılamadı: {e}")),
         }
         if let Err(e) = net::start_beacon(app.my_port, crypto::random_bytes(), tx.clone()) {
-            println!("! yerel ağ keşfi kapalı: {e}");
+            crate::style::err(&format!("yerel ağ keşfi kapalı: {e}"));
         }
         for p in &args.peers {
             app.cmd_connect(&[p.as_str()]);
         }
-        println!("Yerel ağ açık (port {}). İnternet gerekmez.", app.my_port);
+    }
+    if app.my_port != 0 {
+        style::status(true, "Yerel ağ açık", &format!("port {} · internet gerekmez", app.my_port));
     } else {
-        println!("Yerel ağ kapalı. Mesajlar mixnet (düğüm ekliyse) ya da /disa ve /ice ile dosya üzerinden taşınır.");
+        style::status(false, "Yerel ağ kapalı", "mixnet, klasör, dosya ve metin yolları çalışır");
     }
-    println!("{} kişi. Komutlar için /yardim.", app.state.contacts.len());
+    let mixnet = !app.state.nodes.is_empty();
+    style::status(
+        mixnet,
+        if mixnet { "Mixnet açık" } else { "Mixnet kapalı" },
+        &if mixnet {
+            format!("{} düğüm{}", app.state.nodes.len(), mix::SOCKS.get().map(|p| format!(" · SOCKS5 {p}")).unwrap_or_default())
+        } else {
+            "düğüm ekle: /dugum <kod>".into()
+        },
+    );
+    if let Some(f) = &app.state.folder {
+        style::status(true, "Ortak klasör", &f.display().to_string());
+    }
+    println!();
+    println!(
+        "  {} kişi · {} grup · {} oda. Komutlar için {}.",
+        app.state.contacts.len(),
+        app.state.groups.len(),
+        app.state.rooms.len(),
+        style::cyan("/yardim")
+    );
     if app.state.contacts.is_empty() && app.state.rooms.is_empty() {
-        println!("İlk kez mi? Adım adım rehber için /basla yaz.");
+        println!("  İlk kez mi? Adım adım rehber için {} yaz.", style::cyan("/basla"));
     }
+    println!();
 
     drop(pw);
-    spawn_stdin(tx.clone());
+    let more_input = spawn_stdin(tx.clone());
     spawn_mix_ticker(tx.clone(), args.mix_rate);
     spawn_ticker(tx);
     app.tick();
@@ -1384,7 +1427,17 @@ fn main() {
 
     for ev in rx {
         match ev {
-            Event::Line(l) => app.command(&l),
+            Event::Line(l) => {
+                let pasting = matches!(app.pending, Some(Pending::TextImport(_)));
+                app.command(&l);
+                // A blank line after each command's output keeps the screen readable.
+                if !pasting && !app.quit && !l.trim().is_empty() {
+                    println!();
+                }
+                if !app.quit {
+                    let _ = more_input.send(());
+                }
+            }
             Event::Eof => break,
             Event::Incoming { envs, from } => {
                 if let Some(f) = from {
@@ -1426,6 +1479,21 @@ fn main() {
         app.prompt();
     }
     app.save();
+    if app.restart {
+        restart_self();
+    }
+}
+
+/// Run the freshly installed exe in this same console with the same arguments,
+/// and leave with its exit code. Our stdin thread is idle (gated), so the
+/// new process gets every keystroke, its passphrase prompt included.
+fn restart_self() -> ! {
+    let Ok(me) = std::env::current_exe() else { exit_with("yeniden başlatılamadı; kuytu'yu kendin aç") };
+    println!();
+    match std::process::Command::new(me).args(std::env::args_os().skip(1)).status() {
+        Ok(st) => std::process::exit(st.code().unwrap_or(0)),
+        Err(e) => exit_with(&format!("yeniden başlatılamadı ({e}); kuytu'yu kendin aç")),
+    }
 }
 
 /// Passphrases come from the terminal (hidden), or from stdin lines when piped.
@@ -1525,26 +1593,33 @@ fn panic_main() -> ! {
     std::process::exit(0)
 }
 
-fn exit_with(msg: &str) -> ! {
+pub(crate) fn exit_with(msg: &str) -> ! {
     eprintln!("kuytu: {msg}");
     std::process::exit(2)
 }
 
-fn spawn_stdin(tx: Sender<Event>) {
+/// Reads one line each time the main loop asks (a token on the returned
+/// sender), so no read is left pending when the program hands the console
+/// to a restarted copy of itself.
+fn spawn_stdin(tx: Sender<Event>) -> Sender<()> {
+    let (more, gate) = channel::<()>();
+    let _ = more.send(());
     std::thread::spawn(move || {
         // The stdin buffer is shared, so lines read ahead for the passphrase stay queued.
-        for l in std::io::stdin().lines() {
-            match l {
-                Ok(l) => {
+        let mut lines = std::io::stdin().lines();
+        while gate.recv().is_ok() {
+            match lines.next() {
+                Some(Ok(l)) => {
                     if tx.send(Event::Line(l)).is_err() {
                         return;
                     }
                 }
-                Err(_) => break,
+                _ => break,
             }
         }
         let _ = tx.send(Event::Eof);
     });
+    more
 }
 
 /// Poisson process: exponential gaps with the given mean (Loopix).

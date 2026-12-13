@@ -34,6 +34,19 @@ kuytu panik [--profile <dosya>]
 Açılışta ana parola yerine panik parolası girilirse profil sessizce yok edilir ve aynı parolayla boş bir profil açılır;
 ekran normal açılıştan farksızdır. Dosyaya bakan biri panik parolası olup olmadığını göremez.
 
+Güncelleme: `/guncelle` GitHub'daki son sürüme bakar ve yeniyse değişiklik notlarını gösterir;
+`/guncelle notlar` notları her zaman gösterir; `/guncelle kur` indirir, doğrular, eski exe'yi `kuytu.old.exe`
+olarak kenara alır ve programı aynı pencerede yeniden başlatır. Sürüm yalnızca yayın anahtarıyla imzalıysa,
+imzadaki sürüm ve dosya özeti tutuyorsa ve çalışan sürümden yeniyse kurulur; hesap ya da depo ele geçse bile
+imzasız kod çalışmaz. Depo gizliyken o bilgisayarda bir kez `gh auth login` gerekir (yoksa `curl.exe` ile genel
+depodan iner).
+
+Yeni sürüm yayımlamak (anahtar sahibi): `Cargo.toml`'da sürümü artır, commit et, `.\release.ps1`.
+Betik derler, `kuytu imzala` ile imzalar, son sürümden beri olan commit başlıklarını not yapar ve GitHub'a yükler.
+Yayın anahtarı `%USERPROFILE%\.kuytu\release-signing.key` (`kuytu imza-anahtari` açık yarısını yazar); yedekle.
+
+Renkler yalnızca gerçek terminalde açılır; kapatmak için `NO_COLOR=1`.
+
 İlk açılışta `/basla` adım adım rehber verir; `/yardim <konu>` konulara göre yardım
 (baslangic, kisiler, grup, oda, baglanti, mixnet, guvenlik, hepsi).
 
