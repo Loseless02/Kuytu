@@ -155,6 +155,36 @@ gönderen --Sphinx--> karıştırıcı --> karıştırıcı --> karıştırıcı
 - **Silme:** `/sure 1h` (süreli mesaj), `/sil`, `/sil iki` (karşı tarafa da istek), `/sil hepsi` (profili yok et).
 - Kriptografi kendi yazılmadı: x25519-dalek, RustCrypto (chacha20poly1305, hkdf, hmac, sha2, argon2, ml-kem), sphinx-packet.
 
+## Açık kaynak ve dürüstlük
+
+Kod herkese açık. Bu Kuytu'yu zayıflatmaz: güvenlik kodun gizli kalmasına değil, yalnızca senin cihazındaki anahtarlara
+dayanır (Kerckhoffs ilkesi). Kodu okuyan biri nasıl çalıştığını öğrenir; anahtarın olmadan mesajını açamaz. Kod kapalı olsaydı da
+exe tersine çevrilip aynı şey öğrenilebilirdi. Açık olmanın gerçek bedeli şu: bir hata varsa onu bulmak herkes için daha kolay;
+iyi niyetli biri bulursa düzeltilir, kötü niyetli biri bulursa kullanabilir. Signal, Tor ve WireGuard da bu yüzden açık.
+
+Söz vermiyoruz. "Kırılamaz", "asla batmaz" gibi bir iddia yok; bugün kimse dürüstçe böyle bir şey diyemez.
+- Kuytu bir kişinin projesi; kodu hiçbir bağımsız uzman denetlemedi. Hayatın buna bağlıysa tek güvencen yapma.
+- Kullanılan kriptografi kendi yazılmadı, yıllardır incelenen kütüphanelerden geliyor. Ama onları bir araya getiren kod yeni ve
+  hatalar en çok bu birleştirme kısmında çıkar.
+- Testler (birim testleri, düşmanca girdi denemeleri, birkaç cihazlı uçtan uca senaryolar) var; test hatanın yokluğunu kanıtlamaz.
+- Bir hata bulursan GitHub'da bildir; düzeltmeler imzalı sürüm olarak `/guncelle` ile gelir.
+
+Konu konu, neyin sağlam olduğu ve neyin ters gidebileceği:
+
+| Konu | Sağlam olan | Ters gidebilecek olan |
+|---|---|---|
+| Mesaj içeriği | Double Ratchet, her mesaja yeni anahtar; eski anahtar ele geçse bile eski/yeni mesajlar açılmaz | Uygulama hatası; cihazın kendisi ele geçerse ekranda ne varsa görülür |
+| Eşleşme | X25519 + ML-KEM-768 hibrit; kodlar her kanaldan gönderilebilir | Güvenlik numarası karşılaştırılmazsa kod taşıyan kanal araya girebilir |
+| Kimin kimle konuştuğu | Mixnet'te gecikme, karıştırma, sahte trafik; sabit boy zarflar | Kullanıcı ve düğüm azsa saklanılan kalabalık küçük; tüm düğümler tek kişideyse rotalar birleştirilebilir |
+| Yerel ağ | İnternet gerekmez, içerik şifreli | Ağdaki biri bir Kuytu cihazı olduğunu ve hangi cihazların bağlandığını görür |
+| Gruplar | Sunucu yok, her üyeye ayrı şifreli oturum | Kurucu tanıştırırken araya girebilir (güvenlik numarasıyla anlaşılır) |
+| Odalar | Kodu olmayan okuyamaz; üyeler zarfları taşır | Kodu olan herkes okur ve yazar; kod sızarsa oda sızmıştır; üye atılamaz, yeni oda açılır |
+| Ortak klasör, metin, dosya | Taşıyan (OneDrive vb.) yalnızca rastgele görünen, sabit boylu veri görür | Taşıyan ne zaman veri değiştiğini görür |
+| Profil ve panik parolası | Argon2id + XChaCha20; panik parolası dosyada görünmez | Önceden alınmış kopyaları korumaz; SSD'de kalıntı kalabilir; zayıf parola kırılabilir |
+| Silme | Süreli mesaj, iki taraflı silme isteği | Karşı tarafın programı uymazsa ya da ekran görüntüsü alınırsa silinmez |
+| Güncelleme | Yalnızca yayın anahtarıyla imzalı, daha yeni sürüm kurulur | Yayın anahtarı çalınırsa sahte güncelleme imzalanabilir; imzalayana güvenmek zorundasın |
+| Kuantum bilgisayar | Eşleşme ve mesaj içeriği hibrit korumalı | Mixnet katmanı klasik; ileride bugünkü kayıtlardan rotalar (içerik değil) çıkarılabilir |
+
 ## Bilinen sınırlar
 
 - **Anonimlik kalabalıkla gelir.** 3 kullanıcılı bir ağda karıştırma ne kadar iyi olursa olsun saklanılan küme 3 kişidir.
