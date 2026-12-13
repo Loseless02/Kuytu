@@ -38,8 +38,7 @@ Güncelleme: `/guncelle` GitHub'daki son sürüme bakar ve yeniyse değişiklik 
 `/guncelle notlar` notları her zaman gösterir; `/guncelle kur` indirir, doğrular, eski exe'yi `kuytu.old.exe`
 olarak kenara alır ve programı aynı pencerede yeniden başlatır. Sürüm yalnızca yayın anahtarıyla imzalıysa,
 imzadaki sürüm ve dosya özeti tutuyorsa ve çalışan sürümden yeniyse kurulur; hesap ya da depo ele geçse bile
-imzasız kod çalışmaz. Depo gizliyken o bilgisayarda bir kez `gh auth login` gerekir (yoksa `curl.exe` ile genel
-depodan iner).
+imzasız kod çalışmaz. İndirme `gh` varsa onunla, yoksa Windows'ta hazır gelen `curl.exe` ile yapılır.
 
 Yeni sürüm yayımlamak (anahtar sahibi): `Cargo.toml`'da sürümü artır, commit et, `.\release.ps1`.
 Betik derler, `kuytu imzala` ile imzalar, son sürümden beri olan commit başlıklarını not yapar ve GitHub'a yükler.
