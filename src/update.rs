@@ -136,7 +136,8 @@ fn print_notes(rel: &Release) {
         } else if l.trim().is_empty() {
             println!();
         } else {
-            println!("    {}", style::dim(l.trim()));
+            // Commit body lines: keep their indent under the bullet.
+            println!("  {}", style::dim(l.trim_end()));
         }
     }
 }
