@@ -6,6 +6,11 @@ Terminalden çalışan, sunucusuz, uçtan uca şifreli mesajlaşma. Tek dosyalı
 
 ## Çalıştır
 
+Hazır exe: [Releases](https://github.com/Loseless02/Kuytu/releases) sayfasından `kuytu.exe`'yi indir, çalıştır. Kurulum ya da ek DLL gerekmez.
+
+Kaynaktan derlemek için Rust'a ek olarak Windows'ta MSVC bağlayıcısı (`link.exe`) gerekir:
+`winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`
+
 ```
 cargo build --release
 target/release/kuytu            # Windows: target\release\kuytu.exe
